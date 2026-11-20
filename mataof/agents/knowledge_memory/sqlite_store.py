@@ -44,10 +44,16 @@ def signature_of(record: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _counter_snapshot(entry: Optional[dict]) -> Optional[dict]:
+    """Rollback counters contain scalar values and one mutable latency window."""
+    return {**entry, "latencies": list(entry["latencies"])} if entry is not None else None
+
+
 class SQLiteStore(MemoryStore):
     """append-only 执行日志 + 签名聚合索引（线程安全 + 批量提交）。"""
 
-    def __init__(self, path: Optional[str] = None, save_interval: int = 1):
+    def __init__(self, path: Optional[str] = None, save_interval: int = 1, *, wal: bool = False):
+        self._wal = wal
         self._conn: Optional[sqlite3.Connection] = None
         self._pending: list[tuple[str, str, dict]] = []      # (sig_id, exec_id, execution 行)
         # 签名聚合（派生数据；sig_id → 聚合状态）
@@ -56,6 +62,7 @@ class SQLiteStore(MemoryStore):
         # 已存在签名被追加执行 → 聚合统计变化，但签名数不变；
         # 检索侧的向量矩阵按签名数缓存，必须据此刷新受影响的行。
         self._dirty_sigs: set[str] = set()
+        self._signature_stats_initialized = False
         super().__init__(path=None, save_interval=save_interval)
         self.path = path
         if path and os.path.exists(path):
@@ -65,7 +72,11 @@ class SQLiteStore(MemoryStore):
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
             self._conn = sqlite3.connect(self.path, check_same_thread=False)
-            self._conn.execute("PRAGMA synchronous=NORMAL")
+            if self._wal:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=FULL")
+            else:
+                self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS signatures "
                 "(sig_id TEXT PRIMARY KEY, payload TEXT NOT NULL, first_ts INTEGER)")
@@ -84,6 +95,9 @@ class SQLiteStore(MemoryStore):
                 "CREATE INDEX IF NOT EXISTS idx_exec_sig ON executions(sig_id)")
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS signature_stats "
+                "(sig_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         return self._conn
 
     def close(self) -> None:
@@ -109,7 +123,13 @@ class SQLiteStore(MemoryStore):
             self._next_seq = int(meta.get("next_seq", 0) or 1)
             self._evaluations = meta.get("evaluations") or {}
             self._strategy_stats = meta.get("strategy_stats") or {}
-            self._sigs = meta.get("sigs") or {}
+            if version >= 7:
+                self._sigs = {sig_id: json.loads(payload) for sig_id, payload in
+                              conn.execute("SELECT d.sig_id, d.payload FROM signatures s "
+                                           "JOIN signature_stats d USING(sig_id) ORDER BY s.rowid")}
+                self._signature_stats_initialized = True
+            else:
+                self._sigs = meta.get("sigs") or {}
             self._exec_total = int(meta.get("exec_total") or 0)
             # payload/first_ts 从 signatures 表补入（meta 快照不重复存）
             if self._sigs:
@@ -154,6 +174,7 @@ class SQLiteStore(MemoryStore):
             self._strategy_stats = {}
             self._next_seq = 1
             self._exec_total = 0
+            self._signature_stats_initialized = False
 
     def _migrate_v1(self, conn: sqlite3.Connection) -> None:
         """v1（records 表：每执行一条完整记录）→ v2 压缩迁移。
@@ -273,9 +294,9 @@ class SQLiteStore(MemoryStore):
             agg["lat_max"] = float(latency) if agg["lat_max"] is None \
                 else max(agg["lat_max"], float(latency))
 
-    def _ingest_signature(self, rec: dict, record_id: str) -> None:
+    def _ingest_signature(self, rec: dict, record_id: str, sig_id: Optional[str] = None) -> None:
         """把一条完整 KM 记录归并进签名聚合（不落盘）。"""
-        sig_id = signature_of(rec)
+        sig_id = sig_id or signature_of(rec)
         agg = self._sigs.get(sig_id)
         if agg is None:
             payload = {
@@ -305,37 +326,106 @@ class SQLiteStore(MemoryStore):
         if not is_new:
             self._dirty_sigs.add(sig_id)   # 已有签名统计变化 → 检索缓存需刷新
         note = rec.get("llm_note")
-        self._pending.append((sig_id, record_id, {
-            "latency_ms": latency,
-            "effect": effect,
-            "status": status,
-            "anomalies": json.dumps(critical, ensure_ascii=False)
-                         if critical else None,
-            "ts": rec.get("timestamp"),
-            "llm_note": note if isinstance(note, str) and note else None,
-        }))
+        if self.path:
+            self._pending.append((sig_id, record_id, {
+                "latency_ms": latency,
+                "effect": effect,
+                "status": status,
+                "anomalies": json.dumps(critical, ensure_ascii=False)
+                             if critical else None,
+                "ts": rec.get("timestamp"),
+                "llm_note": note if isinstance(note, str) and note else None,
+            }))
         self._exec_total += 1
 
-    # ---- 追加（继承 add：评价表/统计照旧；签名归并 O(1)）----
+    # ---- 追加/评价：同锁内修改与提交，失败恢复本次修改 ----
     def add(self, record: dict) -> str:
-        record_id = super().add(record)     # _records 内存字典 + 增量统计
-        if self.path:
-            self._ingest_signature(record, record_id)
-        return record_id
+        return self._update_record(record, append=True, evaluate=False)[0]
+
+    def record_evaluation(self, record: dict) -> dict:
+        return self._update_record(record, append=False, evaluate=True)[1]
+
+    def add_with_evaluation(self, record: dict) -> tuple[str, dict]:
+        """事实、签名、统计与评价一次提交；失败撤销本次内存修改，允许安全重试。"""
+        return self._update_record(record, append=True, evaluate=True)
+
+    def _update_record(self, record: dict, *, append: bool, evaluate: bool) -> tuple[str, dict]:
+        with self._lock:
+            record_id = f"rec{self._next_seq:08d}" if append else ""
+            sig_id = signature_of(record) if append else None
+            sid = (record.get("strategy") or {}).get("strategy_id") or "unknown"
+            qtype = ((record.get("query_record") or {}).get("query_features") or {}).get("query_type") or "unknown"
+            dimensions = (record.get("strategy") or {}).get("by_dimension") or {}
+            keys = [self._evaluation_key(qtype, dim, name) for dim, name in dimensions.items()
+                    if name and name != "not_applicable"] if evaluate else []
+            old_evals = {k: _counter_snapshot(self._evaluations.get(k)) for k in keys}
+            old_stats = _counter_snapshot(self._strategy_stats.get(sid)) if append else None
+            old_sig = self._sigs.get(sig_id)
+            if old_sig is not None:
+                old_sig = {**old_sig, "critical": dict(old_sig["critical"])}
+            old_record = self._records.get(record_id)
+            old_pending, old_saves = list(self._pending), self._pending_saves
+            old_seq, old_total = self._next_seq, self._exec_total
+            was_dirty = sig_id in self._dirty_sigs
+            try:
+                if append:
+                    self._next_seq += 1
+                    stored = {**record, "record_id": record_id}
+                    self._records[record_id] = stored
+                    self._record_strategy_stats_inplace(stored)
+                    self._ingest_signature(stored, record_id, sig_id)
+                updates = self._record_evaluation_inplace(record) if evaluate else {}
+                payload = self._maybe_save_locked() if append or updates else None
+                if payload is not None:
+                    self._write_payload(payload)
+                    self._pending.clear()
+                    self._pending_saves = 0
+                return record_id, updates
+            except BaseException:
+                # 只撤销本次未完成的修改；不复制全库，也不丢弃此前批量积压。
+                self._next_seq, self._exec_total = old_seq, old_total
+                self._pending, self._pending_saves = old_pending, old_saves
+                if append:
+                    if old_record is None:
+                        self._records.pop(record_id, None)
+                    else:
+                        self._records[record_id] = old_record
+                    if old_stats is None:
+                        self._strategy_stats.pop(sid, None)
+                    else:
+                        self._strategy_stats[sid] = old_stats
+                    if sig_id is not None:
+                        if old_sig is None:
+                            self._sigs.pop(sig_id, None)
+                        else:
+                            self._sigs[sig_id] = old_sig
+                        if not was_dirty:
+                            self._dirty_sigs.discard(sig_id)
+                for key, old in old_evals.items():
+                    if old is None:
+                        self._evaluations.pop(key, None)
+                    else:
+                        self._evaluations[key] = old
+                raise
 
     # ---- 落盘：执行日志批量 INSERT + 签名/元数据快照 ----
-    def _meta_payload(self) -> dict:
+    def _meta_payload(self, *, copy_derived: bool = True, signature_ids=None) -> dict:
+        """默认独立快照；借用派生表时，调用方须持锁并立即只读消费。"""
         import copy as _copy
         # sigs 快照只存聚合计数器（payload/first_ts 在 signatures 表，不重复存储）
+        # Normal commits only touch this batch's signatures. A v6 database is
+        # migrated with one complete snapshot; explicit snapshots stay complete.
+        selected = (self._sigs.items() if signature_ids is None or not self._signature_stats_initialized
+                    else ((sid, self._sigs[sid]) for sid in signature_ids))
         sigs = {sid: {k: (dict(v) if k == "critical" else v)
                       for k, v in agg.items() if k != "payload" and k != "first_ts"}
-                for sid, agg in self._sigs.items()}
+                for sid, agg in selected}
         return {
-            "version": 6,
+            "version": 7,
             "next_seq": self._next_seq,
             "exec_total": self._exec_total,
-            "evaluations": _copy.deepcopy(self._evaluations),
-            "strategy_stats": _copy.deepcopy(self._strategy_stats),
+            "evaluations": _copy.deepcopy(self._evaluations) if copy_derived else self._evaluations,
+            "strategy_stats": _copy.deepcopy(self._strategy_stats) if copy_derived else self._strategy_stats,
             "sigs": sigs,
         }
 
@@ -343,10 +433,10 @@ class SQLiteStore(MemoryStore):
         """全量保存（_backfill_derived 等路径）：增量提交 + 元数据。"""
         if not self.path:
             return
-        payload = {"pending": list(self._pending), "meta": self._meta_payload()}
-        self._pending.clear()
-        self._pending_saves = 0
-        self._write_payload(payload)
+        with self._lock:
+            self._write_payload({"pending": list(self._pending), "meta": self._meta_payload()})
+            self._pending.clear()
+            self._pending_saves = 0
 
     def _maybe_save_locked(self) -> Optional[dict]:
         """锁内调用：按 save_interval 决定是否产出提交载荷（增量 + 元数据）。"""
@@ -354,10 +444,11 @@ class SQLiteStore(MemoryStore):
             return None
         self._pending_saves += 1
         if self._pending_saves >= self.save_interval:
-            self._pending_saves = 0
+            # _update_record 持同一把锁直到同步 _write_payload 返回；载荷只读，
+            # 不跨锁或延迟消费。失败恢复仍使用该方法中独立的 old_evals/old_stats。
             payload = {"pending": list(self._pending),
-                       "meta": self._meta_payload()}
-            self._pending.clear()
+                       "meta": self._meta_payload(copy_derived=False,
+                           signature_ids={sig_id for sig_id, _, _ in self._pending})}
             return payload
         return None
 
@@ -365,15 +456,11 @@ class SQLiteStore(MemoryStore):
         """强制提交（批次结束/进程退出前调用）。"""
         if not self.path:
             return
-        payload = None
         with self._lock:
             if self._pending_saves > 0 or self._pending:
+                self._write_payload({"pending": list(self._pending), "meta": self._meta_payload()})
                 self._pending_saves = 0
-                payload = {"pending": list(self._pending),
-                           "meta": self._meta_payload()}
                 self._pending.clear()
-        if payload is not None:
-            self._write_payload(payload)
 
     def _write_payload(self, payload: dict) -> None:
         if not self.path:
@@ -399,15 +486,23 @@ class SQLiteStore(MemoryStore):
                      ex.get("llm_note")))
             meta = payload["meta"]
             conn.executemany(
+                "INSERT OR REPLACE INTO signature_stats (sig_id, payload) VALUES (?, ?)",
+                [(sig_id, json.dumps(counters, ensure_ascii=False, separators=(",", ":")))
+                 for sig_id, counters in meta["sigs"].items()])
+            if not self._signature_stats_initialized:
+                conn.execute("DELETE FROM meta WHERE key='sigs'")
+            conn.executemany(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 [(k, json.dumps(v, ensure_ascii=False, separators=(",", ":")))
-                 for k, v in meta.items()])
+                 for k, v in meta.items() if k != "sigs"])
             conn.execute("COMMIT")
-        except sqlite3.DatabaseError:
+            self._signature_stats_initialized = True
+        except BaseException as write_error:
             try:
                 conn.execute("ROLLBACK")
-            except sqlite3.DatabaseError:
-                pass
+            except sqlite3.DatabaseError as rollback_error:
+                self.close()
+                raise sqlite3.DatabaseError(f"SQLite 回滚失败，已关闭连接：{rollback_error}") from write_error
             raise
 
     # ---- 只读：签名聚合视图 ----
@@ -484,21 +579,24 @@ class SQLiteStore(MemoryStore):
 
     def get(self, record_id: str) -> Optional[dict]:
         """按执行 record_id 查询：返回所属签名合成记录（无则 None）。"""
-        if not self.path and not self._sigs:
-            return None
-        conn = self._connect()
-        row = conn.execute(
-            "SELECT sig_id, llm_note FROM executions WHERE exec_id = ?",
-            (record_id,)).fetchone()
-        if row is None:
-            return None
-        agg = self._sigs.get(row[0])
-        if not agg:
-            return None
-        record = self._signature_record(row[0], agg)
-        if row[1]:
-            record["llm_note"] = row[1]
-        return record
+        with self._lock:
+            if self.path:
+                conn = self._connect()
+                row = conn.execute(
+                    "SELECT sig_id, llm_note FROM executions WHERE exec_id = ?",
+                    (record_id,)).fetchone()
+            else:
+                raw = self._records.get(record_id)
+                row = (signature_of(raw), raw.get("llm_note")) if raw is not None else None
+            if row is None:
+                return None
+            agg = self._sigs.get(row[0])
+            if not agg:
+                return None
+            record = self._signature_record(row[0], agg)
+            if row[1]:
+                record["llm_note"] = row[1]
+            return record
 
     def count(self) -> int:
         """执行总数（原始事实条数）。"""

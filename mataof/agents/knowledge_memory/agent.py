@@ -43,6 +43,8 @@ from mataof.agents.knowledge_memory.llm_enhance import (
     build_update_llm_analysis,
     request_experience_note,
 )
+from mataof.tools.llm_summarize import llm_summarize_tool
+from mataof.tools.retrieve_round import retrieve_round_tool
 
 # 策略优先级变化判定阈值（累计成功率变化超过该值才报告方向）
 PRIORITY_CHANGE_DELTA = 0.1
@@ -98,7 +100,7 @@ class KnowledgeMemoryAgent:
 
     def __init__(self, store_path: Optional[str] = None,
                  llm: Optional[object] = None, save_interval: int = 1,
-                 backend: str = "json"):
+                 backend: str = "json", *, sqlite_wal: bool = False):
         """store_path=None 时仅内存保存；给定路径时按 backend 持久化。
 
         backend：持久化层实现（持久化层改造实验）——
@@ -116,7 +118,7 @@ class KnowledgeMemoryAgent:
             self.store = JSONLStore(store_path, save_interval=save_interval)
         elif backend == "sqlite":
             from mataof.agents.knowledge_memory.sqlite_store import SQLiteStore
-            self.store = SQLiteStore(store_path, save_interval=save_interval)
+            self.store = SQLiteStore(store_path, save_interval=save_interval, wal=sqlite_wal)
         else:
             self.store = MemoryStore(store_path, save_interval=save_interval)
         self.llm = llm
@@ -205,38 +207,9 @@ class KnowledgeMemoryAgent:
         }
 
         tools = ToolRegistry()
-
-        def retrieve_round(max_records: Optional[int]) -> dict:
-            timing: dict = {}
-            result = self.retrieve(
-                query_analysis,
-                database_state=database_state,
-                system_state=system_state,
-                query_id=query_id,
-                llm_summary=False,   # 每轮不调用；最终统一一次
-                max_records=max_records,
-                summary=summary,
-                timing_out=timing,
-            )
-            return {"retrieval": result, "timing": timing}
-
-        def llm_summarize() -> dict:
-            return build_retrieve_llm_analysis(
-                self.llm, state["last"] or {}, query_analysis)
-
-        tools.register(
-            "retrieve_round", retrieve_round,
-            description="按给定 top-K 检索历史知识（三层匹配 + 匹配计数）",
-            parameters={"required": ["max_records"],
-                        "properties": {"max_records": {"type": ["integer", "null"]}}},
-            side_effect="read", cost="low",
-        )
-        tools.register(
-            "llm_summarize", llm_summarize,
-            description="对最终检索结果生成一次 LLM 解读（只写 llm_analysis）",
-            parameters={"required": [], "properties": {}},
-            side_effect="none", cost="high",
-        )
+        tools.register_spec(retrieve_round_tool(
+            self.retrieve, query_analysis, database_state, system_state, query_id, summary))
+        tools.register_spec(llm_summarize_tool(build_retrieve_llm_analysis, self.llm, state, query_analysis))
 
         runtime = AgentRuntime(self.name, tools, self._agent_policy)
         run_result = runtime.run(
@@ -523,12 +496,15 @@ class KnowledgeMemoryAgent:
         # 累计统计（入库前 vs 入库后）——历史样本保留，评价随累计更新
         sid = record["strategy"]["strategy_id"]
         before = self.store.statistics().get(sid, {})
-        record_id = self.store.add(record)
+        # SQLite 将事实与派生评价合并提交；其他后端保留原协议。
+        combined = getattr(self.store, "add_with_evaluation", None)
+        if callable(combined):
+            record_id, eval_updates = combined(record)
+        else:
+            record_id = self.store.add(record)
+            eval_updates = self.store.record_evaluation(record)
         after = self.store.statistics().get(sid, {})
         notes.extend(self._post_store_notes(record_id))
-        # 策略评价表更新（D1：反馈驱动的动态权重，派生聚合）
-        eval_updates = self.store.record_evaluation(record)
-
         failure_record = (
             effect in ("degraded", "failed")
             or record["execution"]["status"] in ("failed", "timeout")

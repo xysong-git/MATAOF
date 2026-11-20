@@ -88,6 +88,13 @@ def build_plans(query: str, analysis: Optional[dict],
     return build_plan_candidates(query, analysis, device_inventory, max_parallelism)
 
 
+def build_plans_with_notes(query: str, analysis: Optional[dict],
+                           device_inventory: Any = None,
+                           max_parallelism: int = 8) -> tuple[list[dict], list[str]]:
+    from .plans.generator import build_plan_candidates_with_notes
+    return build_plan_candidates_with_notes(query, analysis, device_inventory, max_parallelism)
+
+
 def plan_generation_notes(query: str, analysis: Optional[dict],
                           device_inventory: Any = None) -> list[str]:
     """计划生成器的事实说明（用于决策 notes；不含策略建议）。"""

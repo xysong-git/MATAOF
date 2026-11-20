@@ -67,17 +67,19 @@ from .plans.integration import (
     plan_equivalent_sql,
     plan_summary,
 )
-from .provider import build_plans, plan_generation_notes
+from .provider import build_plans_with_notes
+from mataof.tools.execute_decision import execute_decision_tool
+from mataof.tools.request_evidence import request_evidence_tool
 
 
 # ---------------------------------------------------------------------------
-# Agent 闭环配置（默认保守：最多 2 次尝试 = 初始 + 1 次重规划）
+# Agent 闭环配置：默认仅真实执行失败重试，成功退化反馈用于后续查询。
 # ---------------------------------------------------------------------------
 
 _AGENT_DEFAULTS = {
     "max_attempts": 2,
     "deadline_ms": 30_000.0,
-    "replan_on": ("degraded", "failed"),
+    "replan_on": ("failed",),
     # 初始历史证据为空时，是否允许 Agent 通过消息总线向知识记忆 Agent
     # 请求一次更宽的补充检索（需要调用方注入 recall 工具）。
     "recall_on_empty_evidence": True,
@@ -165,11 +167,14 @@ class OptimizationDecisionAgent:
         if not isinstance(decision_input, dict):
             return decision_input
         prepared = dict(decision_input)
-        if prepared.get("candidate_plans") is not None:
-            return prepared
         planning = prepared.get("planning")
         if not isinstance(planning, dict):
             planning = {}
+        if prepared.get("candidate_plans") is not None:
+            if planning.get("baseline_only") is True:
+                prepared["candidate_plans"] = [p for p in prepared["candidate_plans"]
+                    if isinstance(p, dict) and p.get("plan_id") == "baseline_single_df"]
+            return prepared
         if planning.get("enabled") is False or prepared.get("planning_enabled") is False:
             return prepared
         query = prepared.get("query")
@@ -186,10 +191,12 @@ class OptimizationDecisionAgent:
         except (TypeError, ValueError):
             max_parallelism = 8
         try:
-            prepared["candidate_plans"] = build_plans(
+            prepared["candidate_plans"], prepared["plan_generation_notes"] = build_plans_with_notes(
                 query, analysis, inventory, max_parallelism)
-            prepared["plan_generation_notes"] = plan_generation_notes(
-                query, analysis, inventory)
+            if planning.get("baseline_only") is True:
+                prepared["candidate_plans"] = [p for p in prepared["candidate_plans"]
+                    if p.get("plan_id") == "baseline_single_df"]
+                prepared["plan_generation_notes"].append("D5 QA信息缺失：仅保留原查询DataFrame计划，不从SQL重建优化动作")
         except Exception as exc:  # 生成失败绝不拖垮决策；退回维度策略路径
             prepared["candidate_plans"] = []
             prepared["plan_generation_notes"] = [
@@ -351,6 +358,8 @@ class OptimizationDecisionAgent:
                 ctx.candidate_plans, ctx, plan_ev,
                 evaluations=evaluations if isinstance(evaluations, dict) else None,
                 excluded_plan_ids=excluded_ids,
+                model_version=planning.get('cost_model_version','legacy_v1'),
+                calibration_profiles=planning.get('calibration_profiles'),
                 **plan_kwargs,
             )
             if plan_ev is not ev:
@@ -363,6 +372,8 @@ class OptimizationDecisionAgent:
                 output["decision"]["plan"] = plan_entry
                 output["selected_strategy"]["execution_plan"] = plan_choice.chosen
                 output["plan_selection"] = plan_choice.to_dict()
+                if plan_choice.model_version=='evidence_v2':
+                    output['plan_selection']['calibration_sha256']=planning.get('calibration_sha256')
                 pconf = plan_entry["confidence"]
                 plan_overrides = dimension_overrides(
                     plan_choice.chosen, results["alignment"].applicable, pconf)
@@ -500,7 +511,8 @@ class OptimizationDecisionAgent:
         闭环语义（有界）：
         1. 确定性/LLM 决策选出一个可执行计划；
         2. 通过 execute 工具执行并观察监控反馈；
-        3. 若实测 degraded/failed 且仍有尝试预算 → 排除该计划后重规划；
+        3. 若实际执行 failed/timeout 且仍有预算 → 排除该计划后重规划；
+           成功 degraded 默认仅学习，显式 replan_on 包含 degraded 可恢复旧行为；
         4. 预算耗尽 / 无更优替代 / baseline 失败 → 终止并返回最后一次结果。
 
         与 `decide` 的差异仅在于"是否行动并观察"：决策规则、候选生成、
@@ -525,20 +537,9 @@ class OptimizationDecisionAgent:
 
         tools = ToolRegistry()
         if execute is not None:
-            tools.register(
-                "execute_decision", execute,
-                description="执行当前决策选中的计划，返回执行事实、监控反馈与参照",
-                parameters={"required": ["decision"],
-                            "properties": {"decision": {"type": "object"}}},
-                side_effect="execute", cost="high",
-            )
+            tools.register_spec(execute_decision_tool(execute))
         if recall is not None:
-            tools.register(
-                "request_evidence", recall,
-                description="向知识记忆 Agent 请求补充历史证据（只读）",
-                parameters={"required": [], "properties": {}},
-                side_effect="read", cost="low",
-            )
+            tools.register_spec(request_evidence_tool(recall))
 
         runtime = AgentRuntime(self.name, tools, self._agent_policy)
         # 每次尝试最多消耗 2 步（执行 + 观察决策）；+2 用于首次决策与收尾；
@@ -603,6 +604,10 @@ class OptimizationDecisionAgent:
         else:
             attempt = self._failed_attempt(decision, obs.error,
                                            len(state["attempts"]) + 1)
+            # 工具抛异常时没有 response_time_ms，但运行时测得的尝试成本仍存在。
+            attempt["tool_elapsed_ms"] = float(obs.elapsed_ms)
+            attempt["execution_ms"] = float(obs.elapsed_ms)
+            state["timings"]["execution_ms"] += float(obs.elapsed_ms)
             state["final_monitoring_ms"] = 0.0
         state["attempts"].append(attempt)
 
@@ -655,12 +660,20 @@ class OptimizationDecisionAgent:
         state["recall"] = recall
 
     def _decide_next(self, state: dict, cfg: dict, attempt: dict):
-        """退化为失败/退化且仍有预算 → 排除该计划重规划；否则终止。"""
+        """真实失败可重试；成功退化默认仅学习，显式 degraded 为旧行为消融。"""
         assessment = attempt.get("performance_assessment")
+        execution_status = attempt.get("execution_status")
         plan_id = attempt.get("plan_id")
         attempts = state["attempts"]
 
-        if assessment not in cfg["replan_on"]:
+        # 监控结论不是执行事实。成功结果不得因 failed 解读而重放；真实
+        # failed/timeout 也不能因错误的 improved/unknown 解读而跳过重试。
+        trigger = "failed" if execution_status in ("failed", "timeout") else (
+            "degraded" if execution_status == "success" and assessment == "degraded" else None)
+        attempt["replan_trigger"] = trigger
+        if trigger == "degraded" and trigger not in cfg["replan_on"]:
+            attempt["replan_deferred"] = True
+        if trigger is None or trigger not in cfg["replan_on"]:
             return Finish(result=self._agent_payload(state),
                           reason=f"accepted:{assessment or 'unknown'}")
         if len(attempts) >= cfg["max_attempts"]:
@@ -693,7 +706,7 @@ class OptimizationDecisionAgent:
         state["excluded"] = excluded
         state["pending"] = decision
         return Act("execute_decision", {"decision": decision},
-                   reason=(f"实测 {assessment}（{plan_id}）→ 排除后重规划为 "
+                   reason=(f"实测执行 {execution_status} / 评价 {assessment}（{plan_id}）→ 排除后重规划为 "
                            f"{new_plan_id}"))
 
     def _timed_decide(self, decision_input: dict, llm: Optional[object],
@@ -714,9 +727,14 @@ class OptimizationDecisionAgent:
             "decision_status": decision.get("decision_status"),
             "confidence": decision.get("overall_confidence"),
             "execution_status": execution.get("execution_status"),
+            "failure_reason": execution.get("failure_reason"),
             "response_time_ms": metrics.get("response_time_ms"),
             "performance_assessment": monitoring.get("performance_assessment"),
+            "monitoring_error": monitoring.get("monitoring_error"),
+            "execution_ms": value.get("execution_ms"),
+            "monitoring_ms": value.get("monitoring_ms"),
             "replan": False,
+            "replan_deferred": False,
             "_execution": execution,
             "_monitoring": monitoring,
             "_reference": value.get("monitoring_reference"),
@@ -737,7 +755,9 @@ class OptimizationDecisionAgent:
             "response_time_ms": None,
             "performance_assessment": "failed",
             "error": error,
+            "failure_reason": error,
             "replan": False,
+            "replan_deferred": False,
             "_execution": None,
             "_monitoring": None,
             "_reference": None,
@@ -765,6 +785,9 @@ class OptimizationDecisionAgent:
                 "policy": "deterministic_replan",
                 "max_attempts": int(cfg.get("max_attempts") or 2),
                 "replan_on": list(cfg.get("replan_on") or ()),
+                "successful_degraded_policy": (
+                    "retry_current_query" if "degraded" in cfg.get("replan_on", ())
+                    else "learn_for_future_queries"),
                 # 初始决策是否由 LLM 参与（重规划是确定性的；最终 decision
                 # 可能来自重规划，单独记录避免 run_log 误判“全程未用 LLM”）
                 "llm_used_for_decision": bool(state.get("llm_decide")),

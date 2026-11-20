@@ -62,6 +62,11 @@ from mataof.agents.execution_monitoring.assessment import (
 )
 from mataof.agents.execution_monitoring.anomalies import detect_anomalies
 from mataof.agents.execution_monitoring.llm_enhance import build_llm_analysis
+from mataof.tools.annotate_monitoring import annotate_monitoring_tool
+from mataof.tools.assess_effect import assess_effect_tool
+from mataof.tools.compare_baseline import compare_baseline_tool
+from mataof.tools.detect_anomalies import detect_anomalies_tool
+from mataof.tools.normalize_facts import normalize_facts_tool
 
 _AGENT_DEFAULTS = {
     "enabled": False,
@@ -216,109 +221,11 @@ class ExecutionMonitoringAgent:
         }
 
         tools = ToolRegistry()
-
-        def normalize_facts(monitoring_input: dict) -> dict:
-            raw = monitoring_input if isinstance(monitoring_input, dict) else {}
-            notes: list[str] = []
-            status, failure_reason = normalize_status(
-                raw.get("execution_status"), raw.get("failure_reason"), notes)
-            thresholds = resolve_thresholds(raw.get("thresholds"), notes)
-            metrics = normalize_metrics(raw.get("metrics"), notes)
-            baseline_raw = raw.get("baseline_metrics")
-            return {
-                "status": status,
-                "failure_reason": failure_reason,
-                "thresholds": thresholds,
-                "metrics": metrics,
-                "notes": notes,
-                "has_metrics": any(v is not None for v in metrics.values()),
-                "has_baseline": isinstance(baseline_raw, dict) and bool(baseline_raw),
-            }
-
-        def compare_baseline(metrics: dict, baseline_metrics: Optional[dict],
-                             thresholds: dict) -> dict:
-            notes: list[str] = []
-            comparison, labels = compare_with_baseline(
-                metrics, baseline_metrics, thresholds, notes)
-            return {"comparison": comparison, "labels": labels, "notes": notes}
-
-        def assess_effect(execution_status: str, metrics: dict,
-                          baseline_comparison: dict,
-                          historical_reference: Optional[dict],
-                          thresholds: dict) -> dict:
-            notes: list[str] = []
-            assessment, confidence, basis = assess(
-                execution_status, metrics, baseline_comparison,
-                historical_reference, thresholds, notes)
-            return {"assessment": assessment, "confidence": confidence,
-                    "basis": basis, "notes": notes}
-
-        def anomalies_tool(execution_status: str,
-                           failure_reason: Optional[str], metrics: dict,
-                           baseline_metrics: Optional[dict],
-                           historical_reference: Optional[dict],
-                           thresholds: dict) -> dict:
-            notes: list[str] = []
-            baseline = normalize_metrics(
-                baseline_metrics, notes, prefix="baseline.")
-            anomalies = detect_anomalies(
-                execution_status, failure_reason, metrics, baseline,
-                historical_reference, thresholds)
-            return {"anomalies": anomalies, "notes": notes}
-
-        def llm_tool(monitoring_output: dict) -> dict:
-            return build_llm_analysis(llm, monitoring_output)
-
-        tools.register(
-            "normalize_facts", normalize_facts,
-            description="校验执行状态/指标/阈值（无效值置 null，不估计）",
-            parameters={"required": ["monitoring_input"],
-                        "properties": {"monitoring_input": {"type": "object"}}},
-            side_effect="none", cost="low",
-        )
-        tools.register(
-            "compare_baseline", compare_baseline,
-            description="仅在实测指标与 baseline 均可用时计算变化百分比",
-            parameters={"required": ["metrics", "baseline_metrics", "thresholds"],
-                        "properties": {"metrics": {"type": "object"},
-                                       "baseline_metrics": {"type": "object"},
-                                       "thresholds": {"type": "object"}}},
-            side_effect="none", cost="low",
-        )
-        tools.register(
-            "assess_effect", assess_effect,
-            description="基于实测与 baseline/历史参照判断策略效果",
-            parameters={"required": ["execution_status", "metrics",
-                                     "baseline_comparison", "historical_reference",
-                                     "thresholds"],
-                        "properties": {"execution_status": {"type": "string"},
-                                       "metrics": {"type": "object"},
-                                       "baseline_comparison": {"type": "object"},
-                                       "historical_reference": {"type": "object"},
-                                       "thresholds": {"type": "object"}}},
-            side_effect="none", cost="low",
-        )
-        tools.register(
-            "detect_anomalies", anomalies_tool,
-            description="识别超时/失败/延迟/资源/历史偏离异常（只记录）",
-            parameters={"required": ["execution_status", "failure_reason",
-                                     "metrics", "baseline_metrics",
-                                     "historical_reference", "thresholds"],
-                        "properties": {"execution_status": {"type": "string"},
-                                       "failure_reason": {"type": "string"},
-                                       "metrics": {"type": "object"},
-                                       "baseline_metrics": {"type": "object"},
-                                       "historical_reference": {"type": "object"},
-                                       "thresholds": {"type": "object"}}},
-            side_effect="none", cost="low",
-        )
-        tools.register(
-            "llm_annotate", llm_tool,
-            description="LLM 事实复述与异常关联解读（数字级校验；只写 llm_analysis）",
-            parameters={"required": ["monitoring_output"],
-                        "properties": {"monitoring_output": {"type": "object"}}},
-            side_effect="none", cost="high",
-        )
+        tools.register_spec(normalize_facts_tool(normalize_status, resolve_thresholds, normalize_metrics))
+        tools.register_spec(compare_baseline_tool(compare_with_baseline))
+        tools.register_spec(assess_effect_tool(assess))
+        tools.register_spec(detect_anomalies_tool(normalize_metrics, detect_anomalies))
+        tools.register_spec(annotate_monitoring_tool(build_llm_analysis, llm))
 
         runtime = AgentRuntime(self.name, tools, self._agent_policy)
         run_result = runtime.run(

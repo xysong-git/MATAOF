@@ -148,6 +148,13 @@ def assemble_record(feedback_input: dict, notes: list[str]) -> tuple[Optional[di
     if not sid:
         sid = str(inp.get("strategy_id") or "")
     record["strategy"]["strategy_id"] = sid
+    if inp.get('cost_execution') is not None:
+        from mataof.agents.optimization_decision.plans.calibration import online_cost_metadata
+        cost=online_cost_metadata(inp)
+        if cost is not None:
+            # Static quality/action fields are included in SQLite signature_of;
+            # successful and failed/fallback observations cannot share a mean.
+            record['strategy']['cost_evidence']=cost
     if not record["strategy"]["by_dimension"]:
         record["strategy"]["by_dimension"] = parse_strategy_id(sid)
 

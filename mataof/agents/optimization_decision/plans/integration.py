@@ -81,14 +81,14 @@ def plan_confidence(choice: Optional[PlanChoice], ctx) -> float:
         return 0.0
     if ev.family == "baseline":
         base = 0.60
-        if choice.single_source != "prior":
+        if choice.single_source not in ("prior","unknown_native"):
             base += 0.10
         if ev.history_count:
             base += min(0.10, 0.03 * ev.history_count)
         return round(min(0.90, max(0.30, base)), 4)
 
     base = 0.55
-    if ev.single_ms > 0:
+    if ev.single_ms > 0 and ev.saving_ms is not None:
         ratio = max(0.0, ev.saving_ms / ev.single_ms)
         base += min(0.15, ratio * 0.5)
     if ev.history_count:
@@ -104,6 +104,7 @@ def _source_label(source: str) -> str:
     return {
         "history_baseline": "相似历史 baseline 实测",
         "history_plan_typical": "同查询形状计划实测典型",
+        "qualified_native_execution": "匹配Native动作的合格实测（校准/在线来源可追踪）",
         "prior": "固定先验（非实测）",
     }.get(source, source)
 
@@ -115,6 +116,8 @@ def plan_reason(choice: Optional[PlanChoice], ctx) -> str:
         return "没有可执行的候选计划，保持确定性维度决策。"
     plan = choice.chosen
     pid = plan.get("plan_id")
+    if choice.model_version=='evidence_v2' and choice.baseline_measured_ms is None:
+        return f'Native实测成本UNKNOWN，收益UNKNOWN；选择安全原查询 {pid}，不以其他计划耗时替代Native。'
     if choice.fallback or ev.family == "baseline":
         return (
             f"候选计划均未超过净收益/风险门槛（单条估计 {choice.single_ms:.1f}ms，"
@@ -146,7 +149,7 @@ def plan_decision_entry(choice: Optional[PlanChoice], ctx) -> Optional[dict]:
         "risk": ev.risk,
         "predicted_ms": round(ev.predicted_ms, 3),
         "single_ms": round(ev.single_ms, 3),
-        "saving_ms": round(ev.saving_ms, 3),
+        "saving_ms": None if ev.saving_ms is None else round(ev.saving_ms, 3),
         "fallback": bool(choice.fallback),
     }
 

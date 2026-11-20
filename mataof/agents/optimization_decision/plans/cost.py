@@ -1,5 +1,9 @@
 """计划成本/收益模型与选择规则（确定性、可解释、无编造统计）。
 
+版本：legacy_v1 保留既有协议供冻结对照；evidence_v2 显式启用 P1 的
+动作/数据/环境/查询契约门禁和独立校准。以下先验公式描述 legacy_v1。
+v2 不以其他计划延迟冒充 Native；无足量合格 Native 时 saving_ms 为 null。
+
 目标：在**生成器已经保证可执行**的候选计划中，预测每个计划的执行耗时，
 按"相对单条原查询的净收益"选择；证据不足时退回 baseline。
 
@@ -36,6 +40,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Iterable, Optional
 
 from ..context import DecisionContext
@@ -84,7 +89,7 @@ class PlanEvaluation:
     risk: str
     predicted_ms: float
     single_ms: float
-    saving_ms: float
+    saving_ms: Optional[float]
     required_saving_ms: float
     risk_penalty_ms: float
     eval_penalty_ms: float
@@ -95,19 +100,22 @@ class PlanEvaluation:
     selectable: bool
     excluded_reason: Optional[str] = None
     factors: list = field(default_factory=list)
+    prediction_source: Optional[str] = None
+    calibration_count: int = 0
+    evidence_sources: list = field(default_factory=list)
 
     @property
     def utility_ms(self) -> float:
-        return round(self.saving_ms, 3)
+        return round(self.saving_ms, 3) if self.saving_ms is not None else 0.0
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "plan_id": self.plan_id,
             "family": self.family,
             "risk": self.risk,
             "predicted_ms": round(self.predicted_ms, 3),
             "single_ms": round(self.single_ms, 3),
-            "saving_ms": round(self.saving_ms, 3),
+            "saving_ms": None if self.saving_ms is None else round(self.saving_ms, 3),
             "required_saving_ms": round(self.required_saving_ms, 3),
             "risk_penalty_ms": round(self.risk_penalty_ms, 3),
             "eval_penalty_ms": round(self.eval_penalty_ms, 3),
@@ -120,6 +128,11 @@ class PlanEvaluation:
             "excluded_reason": self.excluded_reason,
             "factors": list(self.factors),
         }
+        if self.prediction_source is not None:
+            result.update(prediction_source=self.prediction_source,
+                          calibration_count=self.calibration_count,
+                          evidence_sources=self.evidence_sources)
+        return result
 
 
 @dataclass
@@ -132,9 +145,11 @@ class PlanChoice:
     single_count: int = 0
     fallback: bool = True
     notes: list = field(default_factory=list)
+    model_version: str = 'legacy_v1'
+    baseline_measured_ms: Optional[float] = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "chosen_plan_id": self.chosen.get("plan_id") if self.chosen else None,
             "baseline_plan_id": self.baseline_plan_id,
             "single_ms": round(self.single_ms, 3),
@@ -144,6 +159,10 @@ class PlanChoice:
             "notes": list(self.notes),
             "evaluations": [e.to_dict() for e in self.evaluations],
         }
+        if self.model_version!='legacy_v1':
+            result.update(model_version=self.model_version,baseline_measured_ms=self.baseline_measured_ms,
+                          baseline_known=self.baseline_measured_ms is not None)
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -415,12 +434,16 @@ def select_plan(plans: list[dict], ctx: DecisionContext,
                 evidence: Optional[HistoryEvidence] = None,
                 evaluations: Optional[dict] = None,
                 excluded_plan_ids: Optional[Iterable[str]] = None,
+                model_version: str = 'legacy_v1',
+                calibration_profiles: Optional[list] = None,
                 **kwargs) -> PlanChoice:
     """在候选计划中选择；无正收益/证据不足 → baseline（安全动作）。
 
     excluded_plan_ids：Agent 闭环重规划时排除已实测失败/退化的计划。
     baseline 永不排除——它是安全动作，也是重规划后的兜底。
     """
+    if model_version not in ('legacy_v1','evidence_v2'):
+        raise ValueError(f'Unknown cost model version: {model_version}')
     choice = PlanChoice()
     if not plans:
         choice.notes.append("没有可执行候选计划")
@@ -439,6 +462,8 @@ def select_plan(plans: list[dict], ctx: DecisionContext,
         plans = kept
 
     baseline = _pick_baseline(plans)
+    if model_version=='evidence_v2':
+        return _select_evidence_plan(plans,ctx,evidence,calibration_profiles or [],**kwargs)
     baseline_id = (baseline or plans[0]).get("plan_id")
     single_ms, source, count = estimate_single_ms(ctx, evidence, baseline_id)
     choice.single_ms = single_ms
@@ -480,4 +505,77 @@ def select_plan(plans: list[dict], ctx: DecisionContext,
             choice.notes.append("最优候选净收益不为正，退回 baseline")
         else:
             choice.notes.append("没有候选超过收益/风险门槛，退回 baseline")
+    return choice
+
+
+def _select_evidence_plan(plans, ctx, evidence, raw_profiles,
+                          min_saving_ms=MIN_SAVING_MS, min_saving_ratio=MIN_SAVING_RATIO,
+                          eval_min_count=3):
+    """Opt-in P1 policy: compatible measured actions outrank legacy priors.
+
+    Independent calibration and qualified online records stay distinct. No
+    observations for an action => calibration needed, not inferred success.
+    Missing measured Native => savings UNKNOWN and S0, never other-plan latency
+    masquerading as the original query's measured cost.
+    """
+    from .calibration import MIN_COST_SAMPLES, cost_statistics_for_plans, validate_profiles
+    if any(type(value) not in (int,float) or not math.isfinite(value) or value<0
+           for value in [min_saving_ms,min_saving_ratio]):
+        raise ValueError('evidence_v2 saving thresholds must be finite nonnegative numbers')
+    profiles=validate_profiles(raw_profiles)
+    baseline=_pick_baseline(plans)
+    if (baseline is None or baseline['plan_id']!=BASELINE_PLAN_ID
+            or baseline.get('equivalence')!='exact' or len(baseline['subqueries'])!=1):
+        raise ValueError('evidence_v2 requires the exact Native S0 candidate')
+    choice=PlanChoice(chosen=baseline or plans[0],model_version='evidence_v2')
+    choice.baseline_plan_id=choice.chosen['plan_id']
+    stats=cost_statistics_for_plans(plans,ctx,evidence,profiles)
+    native=stats[choice.baseline_plan_id]
+    known=baseline is not None and native['count']>=MIN_COST_SAMPLES
+    choice.single_count=native['count']
+    if known:
+        choice.single_ms=native['latency_ms']
+        choice.single_source='qualified_native_execution'
+        choice.baseline_measured_ms=native['latency_ms']
+        choice.notes.append(f"Native合格实测 {native['count']} 次，均值 {choice.single_ms:.3f}ms；校准与在线来源分别记录")
+    else:
+        choice.single_ms,_,_=estimate_single_ms(ctx,None)
+        choice.single_source='unknown_native'
+        choice.notes.append('Native实测基线UNKNOWN；single_ms仅为结构先验，不据此声明净收益；保持S0并等待独立校准或足量真实执行')
+    for plan in plans:
+        pid=plan['plan_id']; data=stats[pid]; family=plan['family']; risk=plan.get('risk','low')
+        is_baseline=pid==choice.baseline_plan_id
+        qualified=data['count']>=MIN_COST_SAMPLES
+        risk_penalty=RISK_PENALTY_MS.get(risk,RISK_PENALTY_MS['high'])
+        required=max(min_saving_ms,min_saving_ratio*choice.single_ms)
+        if ctx.load_level=='high' and len(plan['subqueries'])>1: required+=HIGH_LOAD_EXTRA_MS
+        if risk=='high': required*=1+HIGH_EXTRA_RATIO
+        prediction=(data['latency_ms']+risk_penalty if qualified
+                    else choice.single_ms/_prior_speedup(plan)+risk_penalty)
+        saving=choice.single_ms-prediction if known and qualified else None
+        reason=None
+        if not is_baseline:
+            if plan.get('equivalence')!='exact': reason='evidence_v2只选择经过exact门禁的成本动作'
+            elif not known: reason='Native实测基线UNKNOWN，不能确认收益'
+            elif not qualified: reason=f'匹配的合格动作样本不足{MIN_COST_SAMPLES}次；需要独立校准，不追加普通查询执行'
+            elif saving is None or saving<required: reason='实测动作预测收益未覆盖门槛/风险成本'
+        factors=[f"合格样本{data['count']}次：离线校准{data['offline_count']}，在线执行{data['online_count']}；旧先验不覆盖合格动作实测"]
+        if reason: factors.append(reason)
+        choice.evaluations.append(PlanEvaluation(plan_id=pid,family=family,risk=risk,
+            predicted_ms=prediction,single_ms=choice.single_ms,saving_ms=saving,
+            required_saving_ms=required,risk_penalty_ms=risk_penalty,eval_penalty_ms=0.0,
+            history_count=data['online_count'],history_latency_ms=data.get('online_latency_ms'),
+            eval_count=0,eval_success_ratio=None,selectable=is_baseline or reason is None,
+            excluded_reason=reason,factors=factors,
+            prediction_source='qualified_execution_mean' if qualified else 'prior_only_not_measured',
+            calibration_count=data['offline_count'],evidence_sources=data['provenance']))
+    choices=[e for e in choice.evaluations if e.selectable and e.plan_id!=choice.baseline_plan_id
+             and e.saving_ms is not None and e.saving_ms>0]
+    choices.sort(key=lambda e:(e.predicted_ms,_RISK_ORDER.get(e.risk,9),e.plan_id))
+    if choices:
+        choice.chosen=next(p for p in plans if p['plan_id']==choices[0].plan_id)
+        choice.fallback=False
+        choice.notes.append(f"选择{choices[0].plan_id}：匹配动作实测预测{choices[0].predicted_ms:.3f}ms；未观测候选不冒充已验证更优")
+    else:
+        choice.notes.append('未获得超过收益门槛的合格动作证据，保留Native安全动作')
     return choice

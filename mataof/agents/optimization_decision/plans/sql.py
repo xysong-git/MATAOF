@@ -4,7 +4,7 @@
 必须精确控制**的几类文本操作：
 
 - FROM 设备路径列表的提取/替换（设备分区）；
-- WHERE 中闭合时间范围 `time >= A AND time <= B` 的识别/替换（时间分区）；
+- WHERE 中整数时间上下界与开闭语义的识别，AND 条件下安全求交；
 - 窗口 GROUP BY `([A, B), interval)` 的识别/替换（窗口聚合时间分区）；
 - LIMIT/OFFSET/HAVING/UNION/DISTINCT/LAST/ALIGN BY DEVICE 等会破坏分区
   等价性的结构识别——识别到就拒绝生成对应计划（安全优先）。
@@ -16,7 +16,14 @@ from __future__ import annotations
 
 import fnmatch
 import re
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError
+
+from .interval import MAX_TIMESTAMP, MIN_TIMESTAMP, TimeInterval
 
 _WS_RE = re.compile(r"\s+")
 
@@ -35,7 +42,7 @@ _TIME_RANGE_RE = re.compile(
 )
 
 _WINDOW_RE = re.compile(
-    r"GROUP\s+BY\s*\(\s*\[\s*(?P<start>\d+)\s*,\s*(?P<end>\d+)\s*\)\s*,\s*"
+    r"GROUP\s+BY\s*\(\s*\[\s*(?P<start>-?\d+)\s*,\s*(?P<end>-?\d+)\s*\)\s*,\s*"
     r"(?P<interval>[A-Za-z0-9.]+)"
     r"(?:\s*,\s*(?P<slide>[A-Za-z0-9.]+))?\s*\)",
     re.IGNORECASE,
@@ -47,7 +54,7 @@ _WHERE_RE = re.compile(r"\bWHERE\b(?P<body>.*?)(?=\s+GROUP\s+BY\b|\s+HAVING\b|\s
                        re.IGNORECASE | re.DOTALL)
 
 _FULL_PATH_IN_WHERE_RE = re.compile(
-    r"\broot\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+",
+    r"\broot\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+",
     re.IGNORECASE,
 )
 
@@ -91,7 +98,7 @@ def where_body(query: str) -> Optional[str]:
 
 
 def has_full_path_filter(query: str) -> bool:
-    """WHERE 中是否出现完整测点路径（四段 root.db.group.device.series）。
+    """WHERE 中是否出现完整测点路径（至少三段 root.device.series）。
 
     IoTDB 对“带完整路径值的谓词 + ALIGN BY DEVICE”拒绝（701）；这类查询
     不生成该改写/分区计划（安全门禁）。
@@ -144,7 +151,7 @@ def order_by_direction(query: str) -> Optional[str]:
 
 
 def closed_time_range(query: str) -> Optional[tuple[int, int]]:
-    """识别规范顺序的闭合时间范围；无法确定/多处出现 → None。"""
+    """旧 SQL 字节兼容适配器；新编译事实使用 where_time_condition。"""
     matches = list(_TIME_RANGE_RE.finditer(query))
     if len(matches) != 1:
         return None
@@ -173,6 +180,103 @@ def replace_closed_time_range(query: str, start: int, end: int,
     upper_op = "<=" if upper_inclusive else "<"
     repl = f"{col1} >= {int(start)} AND {col2} {upper_op} {int(end)}"
     return query[:m.start()] + repl + query[m.end():]
+
+
+@dataclass(frozen=True)
+class TimeCondition:
+    interval: Optional[TimeInterval]
+    supported: bool
+    has_time: bool
+
+
+def _is_time_column(node) -> bool:
+    return (isinstance(node, exp.Column) and not node.table
+            and node.name.lower() in ("time", "timestamp"))
+
+
+def _integer_literal(node) -> Optional[int]:
+    sign = -1 if isinstance(node, exp.Neg) else 1
+    value = node.this if isinstance(node, exp.Neg) else node
+    if isinstance(value, exp.Literal) and not value.is_string and re.fullmatch(r"\d+", value.this):
+        number = sign * int(value.this)
+        if MIN_TIMESTAMP <= number <= MAX_TIMESTAMP:
+            return number
+    return None
+
+
+def where_time_condition(query: str, precision: str = "ms") -> TimeCondition:
+    """Extract integer bounds from positive ANDs, without rewriting predicates.
+
+    Value predicates, including parenthesized value-only ORs, stay untouched.
+    Time OR/NOT/functions/unbounded expressions are outside this first contract.
+    Parsing the WHERE alone avoids reparsing wide FROM and SELECT lists.
+    """
+    body = where_body(query)
+    if body is None:
+        return TimeCondition(None, True, False)
+    try:
+        expression = sqlglot.parse_one("SELECT 1 WHERE " + body, read="mysql").args["where"].this
+    except ParseError:
+        return TimeCondition(None, False, True)
+    has_time = any(_is_time_column(c) for c in expression.find_all(exp.Column))
+    if not has_time:
+        return TimeCondition(None, True, False)
+    if precision not in ("ms", "us", "ns"):
+        return TimeCondition(None, False, True)
+    lower, upper = MIN_TIMESTAMP, MAX_TIMESTAMP
+    lower_inc = upper_inc = True
+    seen_lower = seen_upper = False
+    operators = {exp.GTE: ">=", exp.GT: ">", exp.LTE: "<=", exp.LT: "<", exp.EQ: "="}
+    inverse = {">=": "<=", ">": "<", "<=": ">=", "<": ">", "=": "="}
+    pending = [expression]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, exp.Paren):
+            pending.append(node.this)
+            continue
+        if isinstance(node, exp.And):
+            pending.extend((node.this, node.expression))
+            continue
+        if not any(_is_time_column(c) for c in node.find_all(exp.Column)):
+            continue
+        operator = operators.get(type(node))
+        if operator is None:
+            return TimeCondition(None, False, True)
+        if _is_time_column(node.this):
+            number = _integer_literal(node.expression)
+        elif _is_time_column(node.expression):
+            number = _integer_literal(node.this)
+            operator = inverse[operator]
+        else:
+            return TimeCondition(None, False, True)
+        if number is None:
+            return TimeCondition(None, False, True)
+        if operator in (">", ">=", "="):
+            inclusive = operator != ">"
+            if number > lower:
+                lower, lower_inc = number, inclusive
+            elif number == lower:
+                lower_inc = lower_inc and inclusive
+            seen_lower = True
+        if operator in ("<", "<=", "="):
+            inclusive = operator != "<"
+            if number < upper:
+                upper, upper_inc = number, inclusive
+            elif number == upper:
+                upper_inc = upper_inc and inclusive
+            seen_upper = True
+    if not (seen_lower and seen_upper):
+        return TimeCondition(None, False, True)
+    return TimeCondition(TimeInterval(lower, upper, lower_inc, upper_inc, precision), True, True)
+
+
+def restrict_time_interval(query: str, interval: TimeInterval) -> Optional[str]:
+    """Add an intersecting time restriction while retaining every original term."""
+    match = _WHERE_RE.search(query)
+    if match is None or interval.empty:
+        return None
+    replacement = f"({match.group('body').strip()}) AND {interval.predicate()}"
+    return query[:match.start("body")] + replacement + query[match.end("body"):]
 
 
 def window_info(query: str) -> Optional[dict]:
@@ -372,7 +476,11 @@ def expected_columns(query: str, devices: list[str]) -> Optional[list[str]]:
     仅覆盖可确定的简单 SELECT（测点名/单层函数）；别名、LAST、SELECT *、
     测点通配等一律返回 None，由合并层退化为结构校验。
     """
-    items = select_items(query)
+    return _columns_from_items(select_items(query), devices)
+
+
+def _columns_from_items(items: Optional[Sequence[tuple]],
+                        devices: Sequence[str]) -> Optional[list[str]]:
     if items is None or not devices:
         return None
     cols: list[str] = []
@@ -384,3 +492,36 @@ def expected_columns(query: str, devices: list[str]) -> Optional[list[str]]:
                 _, fn, arg = item
                 cols.append(f"{fn}({device}.{arg})")
     return list(dict.fromkeys(cols))
+
+
+@dataclass(frozen=True)
+class CompiledSQL:
+    """Query-local immutable structure; offsets always belong to this SQL.
+
+    Reuse only within one compilation. No global cache, inventory, execution
+    facts or mutable column lists are retained. Time/window rewrites must run
+    after replace_from(), against its returned SQL, rather than reuse offsets.
+    """
+
+    query: str
+    from_span: Optional[tuple[int, int]]
+    from_paths: tuple[str, ...]
+    projection: Optional[tuple[tuple, ...]]
+
+    @classmethod
+    def parse(cls, query: str) -> CompiledSQL:
+        clause = from_clause(query)
+        items = select_items(query)
+        return cls(query=query,
+                   from_span=(clause["start"], clause["end"]) if clause is not None else None,
+                   from_paths=tuple(clause["paths"]) if clause is not None else (),
+                   projection=tuple(items) if items is not None else None)
+
+    def replace_from(self, paths: Sequence[str]) -> Optional[str]:
+        if self.from_span is None or not paths:
+            return None
+        start, end = self.from_span
+        return self.query[:start] + ", ".join(paths) + self.query[end:]
+
+    def expected_columns(self, devices: Sequence[str]) -> Optional[list[str]]:
+        return _columns_from_items(self.projection, devices)

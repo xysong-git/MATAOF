@@ -55,6 +55,8 @@ from mataof.agents.query_analysis.features import (
 from mataof.agents.query_analysis.features.base import structural_flags
 from mataof.agents.query_analysis.relevance import build_optimization_relevance
 from mataof.agents.query_analysis.confidence import compute_confidence
+from mataof.tools.analyze_deterministic import analyze_deterministic_tool
+from mataof.tools.annotate_query import annotate_query_tool
 
 _AGENT_DEFAULTS = {
     "enabled": False,
@@ -208,36 +210,8 @@ class QueryAnalysisAgent:
         }
 
         tools = ToolRegistry()
-
-        def analyze_tool(query: str, query_id: str = "",
-                         database_state: Optional[dict] = None) -> dict:
-            output, parse_ctx = self._deterministic_output(
-                query, query_id, database_state)
-            return {
-                "analysis": output,
-                "signals": self._gap_signals(output, parse_ctx, cfg),
-            }
-
-        def llm_tool(query: str, analysis: dict) -> dict:
-            return build_llm_analysis(query, analysis, llm)
-
-        tools.register(
-            "analyze_deterministic", analyze_tool,
-            description="确定性解析 + 特征提取 + 置信度 + 特征向量（无外部调用）",
-            parameters={"required": ["query"],
-                        "properties": {"query": {"type": "string"},
-                                       "query_id": {"type": "string"},
-                                       "database_state": {"type": "object"}}},
-            side_effect="read", cost="low",
-        )
-        tools.register(
-            "llm_annotate", llm_tool,
-            description="在确定性结果上补充语义标注（只写 llm_analysis 节）",
-            parameters={"required": ["query", "analysis"],
-                        "properties": {"query": {"type": "string"},
-                                       "analysis": {"type": "object"}}},
-            side_effect="read", cost="high",
-        )
+        tools.register_spec(analyze_deterministic_tool(self._deterministic_output, self._gap_signals, cfg))
+        tools.register_spec(annotate_query_tool(build_llm_analysis, llm))
 
         runtime = AgentRuntime(self.name, tools, self._agent_policy)
         run_result = runtime.run(

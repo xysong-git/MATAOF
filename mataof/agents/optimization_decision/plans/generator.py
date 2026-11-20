@@ -15,8 +15,8 @@
 - partial_aggregation：分区 + 部分聚合 + 合并（标量聚合/窗口聚合）。
 
 分区等价性规则：
-- 时间分区：半开区间 [b_i, b_{i+1})，最后一个区间闭合（原始扫描）或保持
-  [b_i, b_{i+1})（窗口聚合）；窗口按 interval 对齐，滑动窗口不分区；
+- 时间分区：保留原始首尾开闭语义，内部分区互斥；窗口沿原始网格对齐，
+  不以 WHERE 的交集移动窗口原点，滑动窗口不分区；
 - 设备分区：按 round-robin 分组，FROM 路径替换为组内设备；
 - 混合：设备组 × 时间区间，组内按时间纵向合并、组间按时间横向合并；
 - 标量聚合的时间分区：count/sum/min/max 可分解；avg/stddev/distinct 等不生成；
@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from .descriptor import (
@@ -35,12 +35,16 @@ from .descriptor import (
     PartitionSpec,
     PlanDescriptor,
     RewriteSpec,
+    action_key,
+    template_key,
+    COMPILER_VERSION,
+    validate_plan_dict,
 )
+from .interval import MAX_TIMESTAMP, MIN_TIMESTAMP, TimeInterval, WindowSpec
 from .sql import (
+    CompiledSQL,
     closed_time_range,
-    expected_columns,
     expand_device_paths,
-    from_clause,
     has_align_by_device,
     has_distinct,
     has_full_path_filter,
@@ -52,11 +56,12 @@ from .sql import (
     normalize_query,
     order_by_direction,
     replace_closed_time_range,
-    replace_from_paths,
     replace_window_range,
     split_devices,
     split_time,
     window_info,
+    where_time_condition,
+    restrict_time_interval,
 )
 from mataof.schemas import parse_interval_to_ms
 
@@ -102,6 +107,10 @@ class QueryPlanInfo:
     functions: tuple[str, ...]
     restrictions: tuple[str, ...]    # 阻止某类计划的事实（用于排除说明）
     notes: tuple[str, ...]
+    compiled_sql: CompiledSQL = field(repr=False, compare=False)
+    time_interval: Optional[TimeInterval] = None
+    window_spec: Optional[WindowSpec] = None
+    scan_interval: Optional[TimeInterval] = None
 
     @property
     def partition_blocked(self) -> bool:
@@ -113,6 +122,7 @@ class QueryPlanInfo:
             "limit", "offset", "having", "union", "distinct", "last",
             "align_by_device", "unknown_shape", "no_from", "from_not_device",
             "non_time_order",
+            "unsupported_time_predicate", "empty_time_range",
         }
         return bool(blocking & set(self.restrictions))
 
@@ -164,13 +174,13 @@ def inspect_query(query: str, analysis: Optional[dict],
         shape = "raw_scan"
 
     # ---- FROM / 设备 ----
-    clause = from_clause(sql)
-    if clause is None:
+    compiled_sql = CompiledSQL.parse(sql)
+    if compiled_sql.from_span is None:
         from_paths: tuple[str, ...] = ()
         restrictions.append("no_from")
         notes.append("FROM 缺失或为子查询，无法做设备分区")
     else:
-        from_paths = tuple(clause["paths"])
+        from_paths = compiled_sql.from_paths
         bad = [p for p in from_paths
                if len([x for x in p.split(".") if x]) > 4
                or len([x for x in p.split(".") if x]) < 2]
@@ -198,20 +208,42 @@ def inspect_query(query: str, analysis: Optional[dict],
     time_range: Optional[tuple[int, int]] = None
     time_source = "none"
     window_interval_ms: Optional[int] = None
-    where_range = closed_time_range(sql)
+    precision = (qf.get("time") or {}).get("timestamp_precision", "ms")
+    condition = where_time_condition(sql, precision)
+    where_interval = condition.interval
+    time_interval = None
+    window_spec = None
+    scan_interval = where_interval
+    if not condition.supported:
+        restrictions.append("unsupported_time_predicate")
+        notes.append("时间谓词不在整数上下界 AND 支持域内，不生成分区计划")
+    if where_interval is not None and where_interval.empty:
+        restrictions.append("empty_time_range")
+        notes.append("时间区间为空，保留原查询的空结果/聚合语义")
     win = window_info(sql) if shape == "window_agg" else None
     if shape == "window_agg":
-        if win is not None and where_range is None:
-            time_range = (win["start"], win["end"])
-            time_source = "window"
-            window_interval_ms = parse_interval_to_ms(win["interval"])
-        elif win is not None and where_range is not None:
-            notes.append("窗口 GROUP BY 与 WHERE 时间范围同时存在，暂不生成时间分区")
+        interval_ms = parse_interval_to_ms(win["interval"]) if win is not None else None
+        if (win is not None and interval_ms
+                and MIN_TIMESTAMP <= win["start"] < win["end"] <= MAX_TIMESTAMP
+                and precision in ("ms", "us", "ns") and condition.supported):
+            factor = {"ms": 1, "us": 1000, "ns": 1000000}[precision]
+            window_spec = WindowSpec(win["start"], win["end"], interval_ms * factor, precision)
+            time_interval = window_spec.output_range
+            scan_interval = (time_interval.intersection(where_interval)
+                             if where_interval is not None else time_interval)
+            if scan_interval.empty:
+                restrictions.append("empty_time_range")
+                notes.append("WHERE 与窗口无交集，保留原查询的空窗口语义")
+            else:
+                time_range = (win["start"], win["end"])
+                time_source = "window"
+                window_interval_ms = interval_ms
         else:
             notes.append("窗口 GROUP BY 形式无法确定（滑动窗口/非显式范围），不做时间分区")
     elif shape in ("raw_scan", "scalar_agg"):
-        if where_range is not None:
-            time_range = where_range
+        if where_interval is not None and not where_interval.empty:
+            time_interval = where_interval
+            time_range = (where_interval.lower, where_interval.upper)
             time_source = "where"
         elif (qf.get("time") or {}).get("has_time_filter"):
             notes.append("时间条件形式非规范闭区间（或含 OR），不做时间分区")
@@ -220,7 +252,7 @@ def inspect_query(query: str, analysis: Optional[dict],
         notes.append("时间范围为空，时间分区不可用")
     time_span_ms: Optional[int] = None
     if time_range is not None:
-        time_span_ms = time_range[1] - time_range[0]
+        time_span_ms = (time_range[1] - time_range[0]) // {"ms": 1, "us": 1000, "ns": 1000000}.get(precision, 1)
     else:
         ts = (qf.get("time") or {}).get("time_span")
         if isinstance(ts, int) and not isinstance(ts, bool) and ts >= 0:
@@ -273,6 +305,8 @@ def inspect_query(query: str, analysis: Optional[dict],
         order=order, functions=funcs,
         restrictions=tuple(dict.fromkeys(restrictions)),
         notes=tuple(notes),
+        compiled_sql=compiled_sql,
+        time_interval=time_interval, window_spec=window_spec, scan_interval=scan_interval,
     )
 
 
@@ -294,8 +328,7 @@ def _native_column_order_known(info: QueryPlanInfo) -> bool:
 def _stats(info: QueryPlanInfo) -> dict:
     return {
         "source_devices": info.device_count,
-        "time_span_ms": (info.time_range[1] - info.time_range[0]
-                         if info.time_range else None),
+        "time_span_ms": info.time_span_ms if info.time_range else None,
         "query_shape": info.shape,
     }
 
@@ -460,7 +493,62 @@ def _base_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
     return plans
 
 
-def _time_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
+class _CompilationColumns:
+    """One compilation's column values; never share mutable output lists."""
+
+    def __init__(self, compiled: CompiledSQL):
+        self.compiled = compiled
+        self.values: dict[tuple[str, ...], Optional[tuple[str, ...]]] = {}
+        # Different partitions repeatedly use the same projection/device cells.
+        # Only immutable strings are shared, within this compilation alone.
+        self.item_values = {item: {} for item in compiled.projection or ()}
+
+    def for_devices(self, devices) -> Optional[list[str]]:
+        key = tuple(devices)
+        if key not in self.values:
+            value = None
+            if self.compiled.projection is not None and key:
+                cols = []
+                for item in self.compiled.projection:
+                    cells = self.item_values[item]
+                    for device in key:
+                        column = cells.get(device)
+                        if column is None:
+                            if item[0] == "raw":
+                                column = f"{device}.{item[1]}"
+                            else:
+                                _, fn, arg = item
+                                column = f"{fn}({device}.{arg})"
+                            cells[device] = column
+                        cols.append(column)
+                value = list(dict.fromkeys(cols))
+            self.values[key] = tuple(value) if value is not None else None
+        saved = self.values[key]
+        return list(saved) if saved is not None else None
+
+
+def _time_slices(info: QueryPlanInfo, parts: int) -> tuple[TimeInterval, ...]:
+    if info.window_spec is not None:
+        return info.window_spec.split(parts)
+    return info.time_interval.split(parts) if info.time_interval is not None else ()
+
+
+def _slice_sql(info: QueryPlanInfo, query: str, piece: TimeInterval) -> Optional[str]:
+    if info.window_spec is not None:
+        if (piece.lower - info.window_spec.origin) % info.window_spec.interval:
+            return None
+        return replace_window_range(query, piece.lower, piece.upper)
+    legacy_range = closed_time_range(query)
+    interval = info.time_interval
+    if (interval is not None and interval.lower_inclusive and interval.upper_inclusive
+            and legacy_range == (interval.lower, interval.upper)):
+        # Preserve established SQL bytes for the old closed-bound contract.
+        return replace_closed_time_range(query, piece.lower, piece.upper, piece.upper_inclusive)
+    return restrict_time_interval(query, piece)
+
+
+def _time_plans(info: QueryPlanInfo, max_parallelism: int,
+                columns: _CompilationColumns, part_counts=TIME_PARTS) -> list[dict]:
     if not info.time_partition_ok or info.time_range is None:
         return []
     if info.shape == "scalar_agg" and (
@@ -472,19 +560,15 @@ def _time_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
     is_window = info.time_source == "window"
     prefix = {"raw_scan": "raw", "scalar_agg": "scalar",
               "window_agg": "window"}.get(info.shape, "unknown")
-    for parts in TIME_PARTS:
-        bounds = split_time(start, end, parts,
-                            info.window_interval_ms if is_window else None)
-        if bounds is None or len(bounds) < 2:
+    for parts in part_counts:
+        slices = _time_slices(info, parts)
+        bounds = [(piece.lower, piece.upper) for piece in slices]
+        if len(bounds) < 2:
             continue
         subqueries: list[str] = []
         ok = True
-        for i, (a, b) in enumerate(bounds):
-            if is_window:
-                sql = replace_window_range(info.sql, a, b)
-            else:
-                sql = replace_closed_time_range(
-                    info.sql, a, b, upper_inclusive=(i == len(bounds) - 1))
+        for piece in slices:
+            sql = _slice_sql(info, info.sql, piece)
             if sql is None:
                 ok = False
                 break
@@ -498,7 +582,7 @@ def _time_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
                                  aggregation_kind=kind)
         if kind is not None:
             merge["kind"] = kind
-        expected = expected_columns(info.sql, list(info.devices))
+        expected = columns.for_devices(info.devices)
         if expected:
             merge["expected_columns"] = expected
             if _native_column_order_known(info):
@@ -535,7 +619,8 @@ def _time_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
     return plans
 
 
-def _device_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
+def _device_plans(info: QueryPlanInfo, max_parallelism: int,
+                  columns: _CompilationColumns) -> list[dict]:
     if not info.device_partition_ok:
         return []
     plans: list[dict] = []
@@ -548,7 +633,7 @@ def _device_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
         groups = split_devices(devices, parts)
         if groups is None or len(groups) < 2:
             continue
-        subqueries = [replace_from_paths(info.sql, g) for g in groups]
+        subqueries = [info.compiled_sql.replace_from(g) for g in groups]
         if any(s is None for s in subqueries):
             continue
         kind = None if info.shape == "raw_scan" else (
@@ -556,10 +641,10 @@ def _device_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
         merge = _partition_merge(info, "horizontal",
                                  device_groups=groups, time_parts=1,
                                  aggregation_kind=kind)
-        expected_groups = [expected_columns(info.sql, g) for g in groups]
+        expected_groups = [columns.for_devices(g) for g in groups]
         if any(expected_groups):
             merge["expected_group_columns"] = expected_groups
-        expected_all = expected_columns(info.sql, devices)
+        expected_all = columns.for_devices(devices)
         if expected_all and _native_column_order_known(info):
             merge["output_columns"] = expected_all
         plan_id = f"{prefix}_device_split_{len(groups)}"
@@ -589,7 +674,8 @@ def _device_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
     return plans
 
 
-def _hybrid_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
+def _hybrid_plans(info: QueryPlanInfo, max_parallelism: int,
+                  columns: _CompilationColumns) -> list[dict]:
     if not (info.time_partition_ok and info.device_partition_ok):
         return []
     if info.shape == "scalar_agg" and (
@@ -605,9 +691,9 @@ def _hybrid_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
     prefix = {"raw_scan": "raw", "scalar_agg": "scalar",
               "window_agg": "window"}.get(info.shape, "unknown")
     for tparts in (2, 4):
-        bounds = split_time(start, end, tparts,
-                            info.window_interval_ms if is_window else None)
-        if bounds is None or len(bounds) < 2:
+        slices = _time_slices(info, tparts)
+        bounds = [(piece.lower, piece.upper) for piece in slices]
+        if len(bounds) < 2:
             continue
         for dparts in (2, 4):
             groups = split_devices(devices, dparts)
@@ -616,16 +702,12 @@ def _hybrid_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
             subqueries: list[str] = []
             ok = True
             for g in groups:
-                base = replace_from_paths(info.sql, g)
+                base = info.compiled_sql.replace_from(g)
                 if base is None:
                     ok = False
                     break
-                for i, (a, b) in enumerate(bounds):
-                    if is_window:
-                        sql = replace_window_range(base, a, b)
-                    else:
-                        sql = replace_closed_time_range(
-                            base, a, b, upper_inclusive=(i == len(bounds) - 1))
+                for piece in slices:
+                    sql = _slice_sql(info, base, piece)
                     if sql is None:
                         ok = False
                         break
@@ -641,10 +723,10 @@ def _hybrid_plans(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
                                      device_groups=groups,
                                      time_parts=len(bounds),
                                      aggregation_kind=kind)
-            expected_groups = [expected_columns(info.sql, g) for g in groups]
+            expected_groups = [columns.for_devices(g) for g in groups]
             if any(expected_groups):
                 merge["expected_group_columns"] = expected_groups
-            expected_all = expected_columns(info.sql, devices)
+            expected_all = columns.for_devices(devices)
             if expected_all and _native_column_order_known(info):
                 merge["output_columns"] = expected_all
             plan_id = f"{prefix}_hybrid_t{len(bounds)}_d{len(groups)}"
@@ -687,10 +769,197 @@ def build_plan_candidates(query: str, analysis: Optional[dict],
     缺失 → 通配查询不生成设备/混合分区计划（时间分区仍可用）。
     """
     info = inspect_query(query, analysis, device_inventory)
+    return _build_from_info(info, max_parallelism)
+
+
+def _copy_plan_containers(value):
+    """Copy compiler-owned JSON containers, sharing only immutable leaf values.
+
+    Wide column/device arrays contain strings. Copying their list in C avoids
+    running generic deepcopy once per cell for every resource variant.
+    """
+    if isinstance(value, dict):
+        return {key: _copy_plan_containers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        if all(map(str.__instancecheck__, value)):
+            return value.copy()
+        return [_copy_plan_containers(item) for item in value]
+    return value
+
+
+def _resource_bases(info: QueryPlanInfo, max_parallelism: int, *, baseline_only=False):
+    filtered_window = info.shape == "window_agg" and "full_path_filter" in info.restrictions
+    cap = 1 if filtered_window else min(max_parallelism, 4)
+    if baseline_only:
+        bases = _base_plans(info, cap)
+    elif filtered_window:
+        # This contract admits only the serial two-way split. Larger grains
+        # cannot enter the catalog, so do not compile their SQL/column arrays.
+        bases = _base_plans(info, cap) + _time_plans(
+            info, cap, _CompilationColumns(info.compiled_sql), part_counts=(2,))
+    else:
+        bases = _build_from_info(info, cap)
+    return [p for p in bases if p["equivalence"] == "exact"], cap, filtered_window
+
+
+def _materialize_resource_plan(info: QueryPlanInfo, base: dict, parallel: int, fetch: int) -> dict:
+    plan = _copy_plan_containers(base)
+    plan["exec_params"].update(parallelism=parallel, fetch_size=fetch)
+    if base["family"] == "exec_mode":
+        plan["plan_id"] = f"exec_fetch_{fetch}_df"
+    elif base["family"] != "baseline":
+        plan["plan_id"] = f"{base['plan_id']}_p{parallel}_f{fetch}"
+    plan["compiler_version"] = COMPILER_VERSION
+    if plan.get("partition") is not None and info.time_interval is not None:
+        plan["partition"]["time_interval"] = info.time_interval.to_dict()
+        plan["partition"]["scan_interval"] = info.scan_interval.to_dict() if info.scan_interval else None
+        if info.window_spec is not None:
+            plan["partition"]["window_spec"] = info.window_spec.to_dict()
+    plan["requirements"] = ["integer_time_interval" if x == "closed_time_range" else x
+                            for x in plan["requirements"]]
+    checked, error = validate_plan_dict(plan)
+    if checked is None:
+        raise ValueError(f"Compiler generated an invalid resource plan: {error}")
+    plan["template_key"] = template_key(plan)
+    plan["plan_key"] = action_key(plan)
+    return plan
+
+
+def resource_plan_parameters(plan: dict) -> Optional[dict]:
+    partition = plan.get("partition")
+    if partition is None and plan.get("family") != "exec_mode":
+        return None
+    partition = partition or {}
+    return {"partition": partition.get("key", "none"),
+            "time_parts": len(partition.get("boundaries") or []) or 1,
+            "device_parts": len(partition.get("device_groups") or []) or 1,
+            "parallelism": plan["exec_params"]["parallelism"],
+            "fetch_size": plan["exec_params"]["fetch_size"]}
+
+
+def prepare_resource_proposals(query: str, analysis: dict, device_inventory: Any,
+                               max_parallelism: int):
+    """Expose legal resource combinations and bind them to this query's compiler."""
+    info = inspect_query(query, analysis, device_inventory)
+    bases, cap, filtered_window = _resource_bases(info, max_parallelism)
+    choices = {}
+    for base in bases:
+        params = resource_plan_parameters(base)
+        if params is None:
+            continue
+        grain = (params["partition"], params["time_parts"], params["device_parts"])
+        params["parallelism"] = [p for p in (1, 2, 4) if p <= min(cap, len(base["subqueries"]))]
+        if base["family"] == "exec_mode":
+            params["fetch_size"] = [4096, LARGE_FETCH_SIZE]
+        else:
+            params["fetch_size"] = [4096] if filtered_window else [DEFAULT_FETCH_SIZE, 4096, LARGE_FETCH_SIZE]
+        choices[grain] = (base, params)
+
+    def compile_proposal(params: dict) -> Optional[dict]:
+        if not isinstance(params, dict) or set(params) != {
+                "partition", "time_parts", "device_parts", "parallelism", "fetch_size"}:
+            return None
+        if (not isinstance(params["partition"], str) or
+                any(type(params[key]) is not int for key in (
+                    "time_parts", "device_parts", "parallelism", "fetch_size"))):
+            return None
+        choice = choices.get((params["partition"], params["time_parts"], params["device_parts"]))
+        if choice is None:
+            return None
+        base, options = choice
+        parallel, fetch = params["parallelism"], params["fetch_size"]
+        if parallel not in options["parallelism"] or fetch not in options["fetch_size"]:
+            return None
+        return _materialize_resource_plan(info, base, parallel, fetch)
+
+    return [params for _, params in choices.values()], compile_proposal
+
+
+def build_resource_candidates(query: str, analysis: Optional[dict],
+                              device_inventory: Any = None,
+                              max_parallelism: int = 4,
+                              max_candidates: int = 12, *,
+                              generation_trace: Optional[dict] = None) -> list[dict]:
+    """Bounded exact actions for plan-level LLM choice.
+
+    Native is first. Remaining slots rotate between fetch/time/device/hybrid
+    buckets, so broad device enumerations cannot evict other legal families.
+    Each partition bucket exposes a middle grain at high and low resources,
+    then other grains. This fixed shortlist is not a measured ranking.
+    Only selected variants are copied; no executable Cartesian product is materialized.
+    """
+    if type(max_parallelism) is not int or max_parallelism < 1:
+        raise ValueError("max_parallelism must be a positive integer")
+    if type(max_candidates) is not int or not 1 <= max_candidates <= 12:
+        raise ValueError("max_candidates must be an integer from 1 to 12")
+    info = inspect_query(query, analysis, device_inventory)
+    bases, cap, filtered_window = _resource_bases(info, max_parallelism, baseline_only=max_candidates == 1)
+    if generation_trace is not None:
+        rule = ("Native 首位，其余槽位按取数、时间、设备、混合分片轮转。"
+                "各分片组优先取中间粒度的高低资源组合")
+        if max_candidates == 1:
+            rule = "候选上限为 1，仅生成 Native"
+        elif filtered_window:
+            rule = "全路径值过滤的窗口聚合仅允许串行双时间分片，另保留 Native 和取数方案"
+        generation_trace.update(
+            rule=rule, compiler_version=COMPILER_VERSION, query_shape=info.shape,
+            restrictions=info.restrictions, notes=_notes_from_info(info), time_range=info.time_range,
+            time_span_ms=info.time_span_ms, device_count=info.device_count,
+            time_partition_ok=info.time_partition_ok, device_partition_ok=info.device_partition_ok,
+            max_candidates=max_candidates, parallelism_cap=cap,
+            base_plans=[plan["plan_id"] for plan in bases],
+        )
+    native = next(p for p in bases if p["family"] == "baseline")
+    output = [_materialize_resource_plan(info, native, 1, DEFAULT_FETCH_SIZE)]
+    if max_candidates == 1:
+        return output
+    fetch_base = next(p for p in bases if p["family"] == "exec_mode")
+    if filtered_window:
+        # IoTDB 2.0.6 returned 720 for both parallel two-way and serial four-way
+        # window splits. Keep only the tested serial two-way resource profile.
+        output.extend(_materialize_resource_plan(info, fetch_base, 1, fetch)
+                      for fetch in (4096, LARGE_FETCH_SIZE))
+        two_way = next((p for p in bases if p["plan_id"] == "window_time_split_2"), None)
+        if two_way is not None:
+            output.append(_materialize_resource_plan(info, two_way, 1, 4096))
+        return output[:max_candidates]
+    buckets = [[(fetch_base, 1, f) for f in (4096, LARGE_FETCH_SIZE)]]
+    for key in ("time", "device", "hybrid"):
+        group = [p for p in bases if (p.get("partition") or {}).get("key") == key]
+        if not group:
+            continue
+        middle = group[len(group) // 2]
+
+        def high(plan):
+            return max(p for p in (1, 2, 4) if p <= min(cap, len(plan["subqueries"])))
+
+        variants = [(middle, high(middle), LARGE_FETCH_SIZE), (middle, 1, DEFAULT_FETCH_SIZE)]
+        variants.extend((p, high(p), 4096 if i % 2 == 0 else LARGE_FETCH_SIZE)
+                        for i, p in enumerate(group) if p is not middle)
+        variants.extend((p, parallel, fetch) for p in group
+                        for parallel in (1, 2, 4) if parallel <= min(cap, len(p["subqueries"]))
+                        for fetch in (DEFAULT_FETCH_SIZE, 4096, LARGE_FETCH_SIZE))
+        seen = set()
+        unique = []
+        for base, parallel, fetch in variants:
+            signature = (base["plan_id"], parallel, fetch)
+            if signature not in seen:
+                seen.add(signature)
+                unique.append((base, parallel, fetch))
+        buckets.append(unique)
+    while len(output) < max_candidates and any(buckets):
+        for bucket in buckets:
+            if bucket and len(output) < max_candidates:
+                output.append(_materialize_resource_plan(info, *bucket.pop(0)))
+    return output
+
+
+def _build_from_info(info: QueryPlanInfo, max_parallelism: int) -> list[dict]:
+    columns = _CompilationColumns(info.compiled_sql)
     plans = _base_plans(info, max_parallelism)
-    plans.extend(_time_plans(info, max_parallelism))
-    plans.extend(_device_plans(info, max_parallelism))
-    plans.extend(_hybrid_plans(info, max_parallelism))
+    plans.extend(_time_plans(info, max_parallelism, columns))
+    plans.extend(_device_plans(info, max_parallelism, columns))
+    plans.extend(_hybrid_plans(info, max_parallelism, columns))
     # 去重（同一 plan_id 只保留首个）并保持确定性顺序
     seen: set[str] = set()
     out: list[dict] = []
@@ -707,6 +976,18 @@ def plan_generation_notes(query: str, analysis: Optional[dict],
                           device_inventory: Any = None) -> list[str]:
     """生成器事实说明（用于决策 notes；不含任何策略建议）。"""
     info = inspect_query(query, analysis, device_inventory)
+    return _notes_from_info(info)
+
+
+def build_plan_candidates_with_notes(query: str, analysis: Optional[dict],
+                                     device_inventory: Any = None,
+                                     max_parallelism: int = 8) -> tuple[list[dict], list[str]]:
+    """Compile candidates and their explanation from the same query view."""
+    info = inspect_query(query, analysis, device_inventory)
+    return _build_from_info(info, max_parallelism), _notes_from_info(info)
+
+
+def _notes_from_info(info: QueryPlanInfo) -> list[str]:
     notes = list(info.notes)
     if info.time_range is not None:
         notes.append(f"时间分区可用范围：{info.time_range[0]}~{info.time_range[1]}"

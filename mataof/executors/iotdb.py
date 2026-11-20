@@ -24,6 +24,7 @@ import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any, Callable, Optional
 
 from mataof.executors.base import ExecutionResult, Executor
@@ -53,11 +54,20 @@ def classify_execution_error(exc: Exception) -> tuple[str, str]:
     """把真实异常分类为 (execution_status, failure_reason)。"""
     msg = str(exc)
     low = msg.lower()
-    if any(k in low for k in ("timeout", "timed out", "time limit", "deadline")):
+    if low.startswith("720:") or any(
+        k in low for k in ("timeout", "timed out", "execution is time out", "time limit", "deadline")
+    ):
         return "timeout", msg[:300]
     if any(k in low for k in _CONNECTION_KEYWORDS):
         return "failed", f"连接异常：{msg[:300]}"
     return "failed", f"{type(exc).__name__}: {msg[:300]}"
+
+
+class _PlanPartError(RuntimeError):
+    def __init__(self, part: int, error: Exception):
+        super().__init__(f"Plan part {part}: {type(error).__name__}: {str(error)[:300]}")
+        self.part = part
+        self.error = error
 
 
 class _CpuSampler:
@@ -115,6 +125,26 @@ class _CpuSampler:
         return round(current / 100.0, 4), round(current / 100.0, 4)
 
 
+@contextmanager
+def _measure_df_execution(metrics: dict):
+    """统一 df 执行计时；采样器启停在计时外，失败也保留已花费时间。"""
+    sampler = _CpuSampler()
+    sampler.start()
+    started = time.perf_counter()
+    try:
+        yield started
+    finally:
+        metrics["response_time_ms"] = (time.perf_counter() - started) * 1000
+        metrics["result_mode"] = "df"
+        metrics["execution_timing"] = "df_complete_v1"
+        cpu_avg, cpu_peak = sampler.stop()
+        mem_avg, mem_peak = sampler.memory_utilization()
+        for key, value in (("cpu_utilization", cpu_avg), ("cpu_utilization_peak", cpu_peak),
+                           ("memory_utilization", mem_avg), ("memory_utilization_peak", mem_peak)):
+            if value is not None:
+                metrics[key] = value
+
+
 class IoTDBExecutor:
     """Apache IoTDB 真实执行器。
 
@@ -126,13 +156,17 @@ class IoTDBExecutor:
     def __init__(self, host: str = "127.0.0.1", port: int = 6667,
                  user: str = "root", password: str = "root",
                  fetch_size: int = 1024, measure_baseline: bool = True,
-                 session_factory: Optional[Callable[..., Any]] = None):
+                 session_factory: Optional[Callable[..., Any]] = None,
+                 *, retry_plan_timeout: bool = False, paired_native_limit: int = 0):
         self._host = host
         self._port = int(port)
         self._user = user
         self._password = password
         self._fetch_size = int(fetch_size)
         self.measure_baseline = bool(measure_baseline)
+        self._retry_plan_timeout = bool(retry_plan_timeout)
+        self._paired_native_remaining = paired_native_limit
+        self._paired_native_enabled = paired_native_limit > 0
         self._session_factory = session_factory or _IotdbSession
         self._sessions: dict = {}          # fetch_size → session（参数级杠杆多会话缓存）
         self._exec_lock = threading.Lock()   # Session 非线程安全：执行串行化（B2 并行）
@@ -140,6 +174,10 @@ class IoTDBExecutor:
         # 保证同一 worker slot 上的 Session 串行使用、不同 slot 可并行。
         self._plan_sessions: dict = {}
         self._plan_lock = threading.Lock()
+
+    @property
+    def paired_native_remaining(self) -> int:
+        return self._paired_native_remaining
 
     # ------------------------------------------------------------------
     def _open(self, fetch_size: Optional[int] = None) -> Any:
@@ -210,23 +248,11 @@ class IoTDBExecutor:
             return sess
 
     def _run_sql_df(self, sql: str, fetch_size: int, slot: int):
-        """执行一条子查询并完整消费 DataFrame 批次（next_df 循环）。"""
-        import pandas as pd
-
+        """2.0.6 的 todf() 在 SDK 内拉取全部分页并构造 DataFrame。"""
         session = self._open_plan_session(fetch_size, slot)
         dataset = session.execute_query_statement(sql)
         try:
-            frames = []
-            while dataset.has_next_df():
-                df = dataset.next_df()
-                if df is not None:
-                    frames.append(df)
-            if frames:
-                return pd.concat(frames, ignore_index=True)
-            # 空结果：保留列结构（否则空分区的纵向/横向合并无法校验）
-            columns = list(dataset.get_column_names()) \
-                if hasattr(dataset, "get_column_names") else []
-            return pd.DataFrame(columns=columns)
+            return dataset.todf()
         finally:
             dataset.close_operation_handle()
 
@@ -242,49 +268,95 @@ class IoTDBExecutor:
             else 1
         parallel = max(1, min(parallel, len(parts)))
 
+        def _run_part(part: int, sql: str, slot: int):
+            try:
+                return self._run_sql_df(sql, fetch_size, slot)
+            except Exception as exc:
+                raise _PlanPartError(part, exc) from exc
+
+        numbered_parts = enumerate(parts, start=1)
         if parallel == 1:
-            return [self._run_sql_df(sql, fetch_size, 0) for sql in parts], \
+            return [_run_part(part, sql, 0) for part, sql in numbered_parts], \
                 len(parts), 1, fetch_size
 
         slots: queue.Queue = queue.Queue()
         for i in range(parallel):
             slots.put(i)
 
-        def _task(sql: str):
+        def _task(part: int, sql: str):
             slot = slots.get()
             try:
-                return self._run_sql_df(sql, fetch_size, slot)
+                return _run_part(part, sql, slot)
             finally:
                 slots.put(slot)
 
         with ThreadPoolExecutor(max_workers=parallel,
                                 thread_name_prefix="mataof-plan") as pool:
-            futures = [pool.submit(_task, sql) for sql in parts]
+            futures = [pool.submit(_task, part, sql) for part, sql in numbered_parts]
             frames = [f.result() for f in futures]   # 保持计划声明顺序
         return frames, len(parts), parallel, fetch_size
 
-    def _execute_plan(self, query: str, plan: dict) -> tuple[dict, str, Optional[str]]:
+    def _execute_plan(self, query: str, plan: dict, *, defer_fallback: bool = False,
+                      read_datanode_load: Optional[Callable[[], dict]] = None) -> tuple[dict, str, Optional[str]]:
         """执行计划：子查询 → 合并 → 结构校验；失败回退原查询（计入总耗时）。"""
         metrics: dict = {}
-        t0 = time.perf_counter()
-        sampler = _CpuSampler()
-        sampler.start()
+        loads = None
+        if read_datanode_load is not None:
+            loads = metrics['datanode_load'] = {'plan_before': read_datanode_load()}
         merge_ms = 0.0
         try:
-            frames, parts, parallel, fetch_size = self._run_plan_frames(plan)
-            merge_t0 = time.perf_counter()
-            merged = merge_results(plan, frames)
-            verify_merged(merged, plan, frames)
-            merge_ms = round((time.perf_counter() - merge_t0) * 1000.0, 2)
-            attempt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            sampler.stop()
+            with _measure_df_execution(metrics) as t0:
+                try:
+                    frames, parts, parallel, fetch_size = self._run_plan_frames(plan)
+                except _PlanPartError as initial:
+                    if not self._retry_plan_timeout or not str(initial.error).startswith("720:"):
+                        raise
+                    from iotdb.utils.exception import StatementExecutionException
+                    if not isinstance(initial.error, StatementExecutionException):
+                        raise
+
+                    reset_started = time.perf_counter()
+                    recovery = metrics["plan_timeout_recovery"] = {
+                        "plan_key": plan.get("plan_key"),
+                        "initial_attempt": {"status": "timeout", "failed_part": initial.part,
+                                            "error": str(initial.error),
+                                            "elapsed_ms": (reset_started - t0) * 1000},
+                    }
+                    self.close()
+                    retry_started = time.perf_counter()
+                    recovery["session_reset_ms"] = (retry_started - reset_started) * 1000
+                    retry = recovery["retry_attempt"] = {"status": "failed"}
+                    try:
+                        frames, parts, parallel, fetch_size = self._run_plan_frames(plan)
+                    except _PlanPartError as repeated:
+                        retry.update(failed_part=repeated.part, error=str(repeated.error))
+                        raise
+                    else:
+                        retry["status"] = "success"
+                    finally:
+                        retry["elapsed_ms"] = (time.perf_counter() - retry_started) * 1000
+                merge_t0 = time.perf_counter()
+                metrics["plan_fetch_wall_ms"] = (merge_t0 - t0) * 1000
+                merged = merge_results(plan, frames)
+                verify_merged(merged, plan, frames)
+                merge_ms = round((time.perf_counter() - merge_t0) * 1000.0, 2)
         except Exception as exc:
-            attempt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            sampler.stop()
+            attempt_ms = metrics["response_time_ms"]
+            if loads is not None:
+                loads['plan_after'] = read_datanode_load()
+            if defer_fallback or plan['plan_id'] == 'baseline_single_df':
+                error = exc.error if isinstance(exc, _PlanPartError) else exc
+                status, reason = classify_execution_error(error)
+                metrics.update(response_time_ms=attempt_ms, plan_attempt_status=status,
+                               plan_attempt_ms=attempt_ms, plan_fallback=False, plan_error=reason)
+                if isinstance(exc, _PlanPartError):
+                    metrics["plan_failed_part"] = exc.part
+                return metrics, status, reason
             return self._fallback_to_query(
                 query, plan, exc, attempt_ms, metrics)
 
-        metrics["response_time_ms"] = attempt_ms
+        if loads is not None:
+            loads['plan_after'] = read_datanode_load()
         metrics["plan_parts"] = parts
         metrics["plan_parallelism"] = parallel
         metrics["plan_fetch_size"] = fetch_size
@@ -293,30 +365,61 @@ class IoTDBExecutor:
         metrics["plan_rows"] = int(len(merged))
         metrics["plan_columns"] = int(len(merged.columns))
         metrics["plan_fallback"] = False
-        cpu_avg, cpu_peak = sampler.stop()
-        if cpu_avg is not None:
-            metrics["cpu_utilization"] = cpu_avg
-        if cpu_peak is not None:
-            metrics["cpu_utilization_peak"] = cpu_peak
-        mem_avg, mem_peak = sampler.memory_utilization()
-        if mem_avg is not None:
-            metrics["memory_utilization"] = mem_avg
-        if mem_peak is not None:
-            metrics["memory_utilization_peak"] = mem_peak
+        metrics["plan_attempt_status"] = "success"
+        if self._paired_native_remaining > 0 and plan["plan_id"] != "baseline_single_df":
+            self._paired_native_remaining -= 1
+            started = time.perf_counter()
+            if loads is not None:
+                loads['native_before'] = read_datanode_load()
+            native_metrics: dict = {}
+            try:
+                with _measure_df_execution(native_metrics):
+                    reference = self._run_sql_df(query, self._fetch_size, -1)
+            except Exception as exc:
+                metrics["paired_native_error"] = str(exc)
+                reference = None
+            finally:
+                native_ms = native_metrics["response_time_ms"]
+                if loads is not None:
+                    loads['native_after'] = read_datanode_load()
+
+            if reference is not None:
+                from mataof.executors.value_comparison import compare_results
+                equivalent, reason = compare_results(reference, merged)
+                same_load = True
+                if loads is not None:
+                    plan_load = loads['plan_before']
+                    plan_bucket = (plan_load['node_id'], plan_load['bucket'])
+                    same_load = plan_load['bucket'] in ('low', 'high') and all(
+                        (sample['node_id'], sample['bucket']) == plan_bucket for sample in loads.values())
+                metrics["result_equivalent"] = equivalent
+                metrics["result_verification_error"] = reason
+                metrics["paired_native_reference"] = {
+                    "source": "executor_paired_native", "plan_id": "baseline_single_df",
+                    "scope": "same_query", "comparable": equivalent and same_load,
+                    "count": 1, "response_time_ms": native_ms,
+                    "result_mode": "df", "execution_timing": native_metrics["execution_timing"],
+                }
+            metrics["paired_native_validation_ms"] = (time.perf_counter() - started) * 1000
         return metrics, "success", None
 
     def _fallback_to_query(self, query: str, plan: dict, exc: Exception,
                            attempt_ms: float,
                            metrics: dict) -> tuple[dict, str, Optional[str]]:
         """计划失败 → 用原查询回退；总耗时 = 尝试 + 回退（不隐藏失败成本）。"""
-        fallback_t0 = time.perf_counter()
-        fb_metrics, fb_status, fb_reason = self._execute_single(query)
-        fallback_ms = round((time.perf_counter() - fallback_t0) * 1000.0, 2)
-        total_ms = round(attempt_ms + fallback_ms, 2)
-        out = dict(fb_metrics)
+        fb_metrics, fb_status, fb_reason = self._execute_single_df(query)
+        fallback_ms = fb_metrics["response_time_ms"]
+        total_ms = attempt_ms + fallback_ms
+        out = {**metrics, **fb_metrics}
+        attempt_status = "failed"
+        if isinstance(exc, _PlanPartError):
+            out["plan_failed_part"] = exc.part
+            exc = exc.error
+            attempt_status, _ = classify_execution_error(exc)
         out.update({
             "response_time_ms": total_ms,
             "plan_fallback": True,
+            "plan_attempt_status": attempt_status,
             "plan_attempt_ms": attempt_ms,
             "plan_fallback_ms": fallback_ms,
             "plan_parts": len(plan.get("subqueries") or []),
@@ -382,33 +485,16 @@ class IoTDBExecutor:
                            ) -> tuple[dict, str, Optional[str]]:
         """执行一条 SQL（DataFrame 批量消费，独立采样）→ (metrics, status, reason)。"""
         metrics: dict = {}
-        sampler = _CpuSampler()
-        t0 = time.perf_counter()
-        sampler.start()
         try:
-            # slot -1：独立的计划会话槽，避免与 agent 计划的 worker slot 重叠
-            # （execute_raw 持 _exec_lock，计划执行走各自 slot，不共享 Session）
-            df = self._run_sql_df(sql, int(fetch_size or self._fetch_size), -1)
+            with _measure_df_execution(metrics):
+                # slot -1：原查询会话；计划 worker 使用各自独立的 slot。
+                df = self._run_sql_df(sql, int(fetch_size or self._fetch_size), -1)
         except Exception as exc:
             status, reason = classify_execution_error(exc)
             return metrics, status, reason
-        finally:
-            sampler.stop()
 
-        metrics["response_time_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-        metrics["result_mode"] = "df"
         metrics["result_rows"] = int(len(df))
         metrics["result_columns"] = int(len(df.columns))
-        cpu_avg, cpu_peak = sampler.stop()
-        if cpu_avg is not None:
-            metrics["cpu_utilization"] = cpu_avg
-        if cpu_peak is not None:
-            metrics["cpu_utilization_peak"] = cpu_peak
-        mem_avg, mem_peak = sampler.memory_utilization()
-        if mem_avg is not None:
-            metrics["memory_utilization"] = mem_avg
-        if mem_peak is not None:
-            metrics["memory_utilization_peak"] = mem_peak
         return metrics, "success", None
 
     @staticmethod
@@ -423,12 +509,12 @@ class IoTDBExecutor:
         return None
 
     # ------------------------------------------------------------------
-    def execute_raw(self, sql: str, result_mode: str = "row",
+    def execute_raw(self, sql: str, result_mode: str = "df",
                     fetch_size: Optional[int] = None) -> ExecutionResult:
         """原生 SQL 直发（无策略/无计划）· 双口径。
 
         row：逐行消费（与历史 native baseline 完全一致）；
-        df ：DataFrame 批量消费（与 agent 计划路径同消费方式）。
+        df ：DataFrame 完整消费（默认，与 agent 计划路径同消费与计时方式）。
         用于隔离“客户端批量读”与“决策/计划”各自的贡献。
         """
         if result_mode not in ("row", "df"):
@@ -458,8 +544,8 @@ class IoTDBExecutor:
             timestamp = int(time.time() * 1000)
 
             baseline_metrics: Optional[dict] = None
-            if self.measure_baseline and query.strip():
-                b_metrics, b_status, _ = self._execute_single(query)
+            if self.measure_baseline and not self._paired_native_enabled and query.strip():
+                b_metrics, b_status, _ = self._execute_single_df(query)
                 if b_status == "success":
                     baseline_metrics = b_metrics
                 # baseline 失败：不携带 baseline（监控 Agent 如实标记，不编造）
@@ -471,13 +557,18 @@ class IoTDBExecutor:
                 if isinstance(plan_raw, dict) else (None, None)
             result_mode = ((plan or {}).get("exec_params") or {}).get("result_mode", "df")
             if plan is not None and result_mode == "df":
-                metrics, status, reason = self._execute_plan(query, plan)
+                plan_options = {}
+                if strategy.get("defer_plan_fallback") is True:
+                    plan_options['defer_fallback'] = True
+                if strategy.get('read_datanode_load') is not None:
+                    plan_options['read_datanode_load'] = strategy['read_datanode_load']
+                metrics, status, reason = self._execute_plan(query, plan, **plan_options)
             else:
                 sql = strategy.get("equivalent_sql")
                 if not sql or not isinstance(sql, str):
                     sql = query   # 执行级策略：SQL 不变，由引擎按其能力执行
                 fetch_size = self._fetch_size_of(strategy)
-                metrics, status, reason = self._execute_single(sql, fetch_size=fetch_size)
+                metrics, status, reason = self._execute_single_df(sql, fetch_size=fetch_size)
                 if plan_raw is not None:
                     metrics["plan_fallback"] = True
                     metrics["plan_error"] = plan_error or "计划 result_mode 不是 df"

@@ -35,6 +35,7 @@ def build_executor(executor_spec: Any) -> Executor:
             password=str(spec.get("password") or "root"),
             fetch_size=int(spec.get("fetch_size") or 1024),
             measure_baseline=bool(spec.get("measure_baseline", True)),
+            paired_native_limit=int(spec.get("paired_native_limit", 0)),
         )
     if isinstance(executor_spec, dict) and executor_spec.get("type") == "null":
         return NullExecutor()

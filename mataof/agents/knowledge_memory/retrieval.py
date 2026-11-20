@@ -525,6 +525,10 @@ def retrieve(store, query_analysis: dict, database_state: Optional[dict],
                 "effect": rec.get("execution_result"),
             },
         })
+        cost=(rec.get('strategy') or {}).get('cost_evidence')
+        if isinstance(cost,dict):
+            records_for_decision[-1]['cost_evidence']=dict(cost)
+            records_for_decision[-1]['execution_feedback']['status']=(rec.get('execution') or {}).get('status')
 
     t_evidence = perf_counter()
     evaluations = store.evaluations()

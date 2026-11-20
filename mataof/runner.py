@@ -20,12 +20,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from functools import partial
+from typing import Any, Callable, Optional
+
+from mataof.tools.execute_decision import execute_decision
+from mataof.tools.request_evidence import request_evidence
 
 from mataof.agents.query_analysis import analyze
 from mataof.agents.query_analysis import run_agent as run_query_analysis_agent
@@ -35,11 +41,13 @@ from mataof.agents.execution_monitoring import (
     monitor,
 )
 from mataof.agents.execution_monitoring import run_agent as run_monitoring_agent
+from mataof.agents.execution_monitoring.normalize import normalize_metrics
 from mataof.agents.knowledge_memory import KnowledgeMemoryAgent
 from mataof.executors import build_executor
 from mataof.executors.base import ExecutionResult, Executor
 from mataof.llm import build_llm_client
 from mataof.runtime import AgentBus, AgentMessage
+from mataof.schemas import execution_monitoring_output_template, query_analysis_output_template
 from mataof.similarity import (baseline_sample_adequate, build_history_evidence,
                                compact_features, same_shape_evidence)
 
@@ -327,6 +335,15 @@ def build_historical_reference(decision: Any, historical_records: Any,
     }
 
 
+def resolve_ablation_config(raw: Any) -> dict:
+    """只接受已定义的布尔干预，避免字符串false等配置静默生效。"""
+    keys = {"no_query_analysis", "no_knowledge", "no_monitoring_feedback"}
+    if (not isinstance(raw, dict) or set(raw) - keys
+            or any(type(v) is not bool for v in raw.values())):
+        raise ValueError("ablation requires known boolean flags")
+    return {key: raw.get(key, False) for key in sorted(keys)}
+
+
 @dataclass
 class RunnerConfig:
     """PipelineRunner 配置。所有字段可缺省（安全默认）。"""
@@ -342,6 +359,8 @@ class RunnerConfig:
     thresholds: dict = field(default_factory=dict)
     reference_time: Optional[int] = None        # 历史时效衰减参考时间
     llm: Optional[dict] = None                  # LLM 配置（mataof/llm.py；None → 不启用）
+    llm_required: bool = False
+    dual_agent: dict = field(default_factory=dict)  # plan-level single/frozen/learning
     run_id: Optional[str] = None                # 本轮运行标识（自动生成；保证文件名唯一）
     per_file_limit: Optional[int] = None        # 每个 SQL 文件最多取多少条语句（None → 全量）
     sample_mode: str = "seq"                    # 采样方式：seq（顺序前 N 条）| random（随机抽样，种子可复现）
@@ -359,16 +378,19 @@ class RunnerConfig:
     planning: dict = field(default_factory=dict)  # 决策 Agent 计划生成配置（enabled 等）
     # Agent 闭环（默认关闭）：决策 → 执行 → 观察 →（退化时）重规划。
     # {"enabled": true, "max_attempts": 2, "deadline_ms": 30000,
-    #  "replan_on": ["degraded", "failed"]}
+    #  "replan_on": ["failed"]}；显式 degraded 可恢复旧行为做消融。
     # 兼容旧配置；等价于 agents.optimization_decision。
     agent: dict = field(default_factory=dict)
     # 四 Agent 运行时配置（默认全部关闭）：
     # {"enabled": false, "query_analysis": {...}, "optimization_decision": {...},
     #  "execution_monitoring": {...}, "knowledge_memory": {...}}
     agents: dict = field(default_factory=dict)
+    # D5：功能/信息通路消融；原始事实与安全门禁始终保留。
+    ablation: dict = field(default_factory=dict)
     plan_max_parallelism: int = 8               # 计划子查询最大并行度
     plan_min_saving_ms: Optional[float] = None  # 计划净收益门槛（缺省 → 成本模型默认）
     plan_min_saving_ratio: Optional[float] = None
+    trace_plan: bool = False
 
 
 class _BackfillFuture:
@@ -453,15 +475,40 @@ class PipelineRunner:
 
     def __init__(self, config: RunnerConfig):
         self.config = config
-        self.llm = build_llm_client(config.llm)   # None → 确定性路径（兜底）
+        self.ablation = resolve_ablation_config(config.ablation)
+        from mataof.agents.optimization_decision.plans.calibration import MODEL_VERSIONS, load_calibration
+        planning=config.planning or {}
+        self._cost_model_version=planning.get('cost_model_version','legacy_v1')
+        if self._cost_model_version not in MODEL_VERSIONS:
+            raise ValueError('Unknown planning.cost_model_version')
+        if 'calibration_profiles' in planning:
+            raise ValueError('Runner calibration_profiles is reserved; use a pinned calibration_file')
+        calibration_file=planning.get('calibration_file')
+        calibration_hash=planning.get('calibration_sha256')
+        if bool(calibration_file)!=bool(calibration_hash):
+            raise ValueError('calibration_file and calibration_sha256 are required together')
+        if calibration_file and self._cost_model_version!='evidence_v2':
+            raise ValueError('Explicit calibration requires evidence_v2')
+        self._cost_calibration=load_calibration(calibration_file,calibration_hash) if calibration_file else []
+        self._plan_agent_mode = bool(config.dual_agent) or (config.llm or {}).get('decision_mode') == 'llm_plan_primary'
+        llm_spec = dict(config.llm or {})
+        if self._plan_agent_mode:
+            llm_spec['cache_file'] = None
+        self.llm = build_llm_client(llm_spec)
+        if (config.llm_required or self._plan_agent_mode) and self.llm is None:
+            raise ValueError('This mode requires a configured LLM client')
         self.km = KnowledgeMemoryAgent(store_path=config.knowledge_store, llm=self.llm,
                                        save_interval=config.knowledge_save_interval,
-                                       backend=config.knowledge_backend)
+                                       backend=config.knowledge_backend,
+                                       sqlite_wal=config.dual_agent.get('lightweight_plan_runtime') is True)
         self.executor: Executor = build_executor(config.executor)
         # Agent 配置（默认关闭 → 保持原确定性流水线；不影响既有实验）。
         # agents 是新的四 Agent 配置；旧 agent 节映射到 optimization_decision。
         self.agents_config = resolve_agents_config(config.agents, config.agent)
         self.agent_config = dict(self.agents_config["optimization_decision"])
+        if self.ablation["no_knowledge"]:
+            # 不让OD在空历史后经recall重新取得被消融的决策证据。
+            self.agent_config["recall_on_empty_evidence"] = False
         self._agent_enabled = bool(self.agent_config.get("enabled"))
         self._qa_agent_enabled = bool(
             self.agents_config["query_analysis"].get("enabled"))
@@ -532,6 +579,22 @@ class PipelineRunner:
         self._llm_futures: list = []
         self._llm_futures_lock = threading.Lock()
         self._trace_paths: dict = {}   # query_id → 实际落盘路径（异步回写用）
+        self.dual_session = None
+        self._plan_query_cache = {}
+        self._dual_query_lock = threading.Lock()
+        if self._plan_agent_mode:
+            from mataof.agents.learning_feedback import RuleStore
+            from mataof.agents.optimization_decision.plan_policy import DualAgentSession
+            rule_path = config.dual_agent.get('rules_path')
+            if rule_path is None and config.knowledge_store:
+                rule_path = config.knowledge_store + '.rules.db'
+            self.dual_session = DualAgentSession(self.llm, RuleStore(rule_path,
+                wal=config.dual_agent.get('lightweight_plan_runtime') is True),
+                config=config.dual_agent, mode=config.dual_agent.get('mode', 'learning'))
+            self._seq = self.dual_session.store.max_sequence
+            self._llm_async = False
+            self._llm_every = 1
+            self._qa_agent_enabled = self._em_agent_enabled = self._km_agent_enabled = False
 
     def _llm_for_query(self) -> Optional[object]:
         """按采样率决定本条查询是否启用同步 LLM；未采样 → None（确定性快路径）。
@@ -601,6 +664,18 @@ class PipelineRunner:
                        llm_qa: Optional[object] = None
                        ) -> tuple[dict, Optional[dict]]:
         """分析入口：QA Agent 或确定性实现，返回 (analysis, Agent 元数据)。"""
+        if self.ablation["no_query_analysis"]:
+            analysis = query_analysis_output_template()
+            analysis.update(query_id=query_id, query=query,
+                            unknown_features=["D5 no_query_analysis：未提取优化特征"],
+                            ablated=True)
+            # False/0会被误读为已确认不存在；未知特征一律保持null。
+            for section in analysis["query_features"].values():
+                for key, value in section.items():
+                    if isinstance(value, (bool, int, float)):
+                        section[key] = None
+            analysis["llm_analysis"]["notes"] = ["QA功能通路已消融，不调用QA或LLM"]
+            return analysis, None
         if self._qa_agent_enabled:
             out = run_query_analysis_agent(
                 query, query_id=query_id,
@@ -725,6 +800,18 @@ class PipelineRunner:
                       external_llm: bool = False
                       ) -> tuple[dict, Optional[dict]]:
         """监控实现：统一确定性路径与 Agent 路径。"""
+        if self.ablation["no_monitoring_feedback"]:
+            feedback = execution_monitoring_output_template()
+            for key in ("query_id", "strategy_id", "execution_status", "failure_reason"):
+                feedback[key] = monitoring_input.get(key)
+            feedback["metrics"].update(normalize_metrics(
+                monitoring_input.get("metrics"), feedback["notes"]))
+            feedback["notes"].append("D5 no_monitoring_feedback：仅保留执行事实，不判断性能或解读异常")
+            if feedback["execution_status"] in ("failed", "timeout"):
+                feedback["performance_assessment"] = "failed"
+                feedback["feedback"]["strategy_effective"] = False
+                feedback["feedback"]["assessment_basis"] = ["执行器返回真实失败/超时状态"]
+            return feedback, None
         if self._em_agent_enabled:
             out = run_monitoring_agent(
                 monitoring_input, llm=llm,
@@ -752,25 +839,50 @@ class PipelineRunner:
         return self._monitor_impl(monitoring_input, llm=llm,
                                   external_llm=external_llm)
 
+    @staticmethod
+    def _monitoring_unavailable(monitoring_input: dict, error: Exception) -> dict:
+        """保留执行事实；监控失败不改写为数据库失败，也不生成效果结论。"""
+        feedback = execution_monitoring_output_template()
+        for key in ("query_id", "strategy_id", "execution_status", "failure_reason"):
+            feedback[key] = monitoring_input.get(key)
+        try:
+            feedback["metrics"].update(normalize_metrics(
+                monitoring_input.get("metrics"), feedback["notes"]))
+        except Exception as metrics_error:
+            # 原始指标仍保留在 trace.execution；无法校验的反馈指标保持 null。
+            feedback["notes"].append(f"指标校验不可用：{type(metrics_error).__name__}: {metrics_error}")
+        reason = f"{type(error).__name__}: {error}"
+        feedback["monitoring_error"] = reason
+        feedback["notes"].append(f"监控不可用，保留真实执行状态，效果为 insufficient_evidence：{reason}")
+        return feedback
+
     def _execute_and_monitor(self, decision: dict, query: str, query_id: str,
                              analysis: dict, historical_records: Any,
                              bus: Optional[AgentBus] = None,
-                             monitor_sender: str = "runner") -> dict:
+                             monitor_sender: str = "runner", *,
+                             historical_system_state: Optional[dict] = None,
+                             execute_query: Optional[Callable] = None) -> dict:
         """执行一次决策并生成监控反馈；返回可序列化的执行事实与计时。"""
         t_exec = time.perf_counter()
-        execution: ExecutionResult = self.executor.execute(
-            query, query_id, decision.get("selected_strategy") or {}
-        )
+        try:
+            execution: ExecutionResult = (execute_query or self.executor.execute)(
+                query, query_id, decision.get("selected_strategy") or {}
+            )
+        except Exception as exc:
+            # 两种控制流都保留执行异常事实；重试仍只由 OD 控制环决定。
+            # 未返回的数据库指标和执行时间戳保持未知，不用客户端计时替代。
+            execution = ExecutionResult(
+                execution_status="failed",
+                failure_reason=f"{type(exc).__name__}: {exc}",
+            )
         execution_ms = (time.perf_counter() - t_exec) * 1000.0
 
         t_mon = time.perf_counter()
         # 历史参照 = 相似历史中的实测延迟（baseline 计划优先）：已见过的查询
         # 必须能判断 improved/unchanged/degraded；全新查询才允许证据不足。
-        reference = build_historical_reference(
-            decision, historical_records, self.config.reference_time,
-            query_analysis=analysis,
-            database_state=self.config.database_state,
-        )
+        reference = None
+        history_lookup_ms = 0.0
+        paired_reference_source = None
         monitoring_input = {
             "query_id": query_id,
             "strategy_id": (decision.get("selected_strategy") or {}).get("strategy_id") or "",
@@ -782,10 +894,66 @@ class PipelineRunner:
             "thresholds": self.config.thresholds or None,
         }
         # 监控 Agent 的 LLM 解读由 runner 的合并调用统一管理（不重复调用）
-        feedback, monitoring_agent = self._monitor(
-            monitoring_input, llm=None, external_llm=True,
-            bus=bus, sender=monitor_sender)
-        monitoring_ms = (time.perf_counter() - t_mon) * 1000.0
+        try:
+            if not (self.ablation["no_monitoring_feedback"] or self.ablation["no_query_analysis"]):
+                if callable(historical_records):
+                    # The lightweight plan path can defer similarity retrieval:
+                    # an exact, fully checked current Native pair is stronger
+                    # evidence than a historical shape match.
+                    pair = execution.metrics.get('paired_native_reference')
+                    pair = pair if isinstance(pair, dict) else {}
+                    latency = pair.get('response_time_ms')
+                    count = pair.get('count')
+                    paired = (execution.execution_status == 'success'
+                        and execution.metrics.get('result_equivalent') is True
+                        and not execution.metrics.get('plan_fallback')
+                        and pair.get('comparable') is True and pair.get('scope') == 'same_query'
+                        and pair.get('plan_id') == _BASELINE_PLAN_ID
+                        and type(latency) in (int, float) and math.isfinite(latency) and latency > 0
+                        and type(count) is int and count >= 1)
+                    if paired:
+                        plan = (decision.get('selected_strategy') or {}).get('execution_plan') or {}
+                        if plan.get('plan_id') == _BASELINE_PLAN_ID:
+                            # Two observations of the same Native action cannot
+                            # establish an optimization improvement.
+                            paired_reference_source = 'native_self_reference'
+                            monitoring_input['baseline_metrics'] = None
+                        else:
+                            paired_reference_source = 'paired_native_reference'
+                            reference = dict(pair)
+                            monitoring_input['baseline_metrics'] = {'response_time_ms': latency}
+                    else:
+                        lookup_started = time.perf_counter()
+                        if historical_system_state is not None:
+                            load = (execution.metrics.get('datanode_load') or {}).get('plan_before')
+                            state = historical_system_state
+                            if load is not None:
+                                state = {**state, 'datanode_id': load['node_id'],
+                                         'datanode_load_bucket': load['bucket']}
+                            historical_records = historical_records(state)
+                        else:
+                            historical_records = historical_records()
+                        history_lookup_ms = (time.perf_counter()-lookup_started)*1000
+                if paired_reference_source is None:
+                    reference = build_historical_reference(
+                        decision, historical_records, self.config.reference_time,
+                        query_analysis=analysis,
+                        database_state=self.config.database_state,
+                    )
+            monitoring_input["historical_reference"] = reference
+            feedback, monitoring_agent = self._monitor(
+                monitoring_input, llm=None, external_llm=True,
+                bus=bus, sender=monitor_sender)
+            if (feedback.get("execution_status") != execution.execution_status
+                    or (execution.execution_status == "success"
+                        and feedback.get("performance_assessment") == "failed")
+                    or (execution.execution_status in ("failed", "timeout")
+                        and feedback.get("performance_assessment") in ("improved", "unchanged", "degraded"))):
+                raise ValueError("监控结论与真实执行状态不一致")
+        except Exception as exc:
+            feedback = self._monitoring_unavailable(monitoring_input, exc)
+            monitoring_agent = None
+        monitoring_ms = (time.perf_counter() - t_mon) * 1000.0-history_lookup_ms
         return {
             "agent": monitoring_agent,
             "execution": {
@@ -797,53 +965,22 @@ class PipelineRunner:
             },
             "monitoring": feedback,
             "monitoring_reference": reference,
+            "paired_reference_source": paired_reference_source,
+            "historical_retrieval_ms": history_lookup_ms,
             "monitoring_input": monitoring_input,
             "execution_ms": round(execution_ms, 3),
             "monitoring_ms": round(monitoring_ms, 3),
         }
 
-    def _agent_execute_tool(self, decision: dict, query: str, query_id: str,
-                            analysis: dict, historical_records: Any,
-                            bus: Optional[AgentBus] = None) -> dict:
-        """Agent 的执行工具：异常也转成事实性的失败结果，不中断控制环。"""
-        try:
-            return self._execute_and_monitor(
-                decision, query, query_id, analysis, historical_records,
-                bus=bus, monitor_sender="optimization_decision")
-        except Exception as exc:   # 执行层异常 → failed（真实错误文本，不编造）
-            reason = f"{type(exc).__name__}: {exc}"
-            monitoring_input = {
-                "query_id": query_id,
-                "strategy_id": (decision.get("selected_strategy") or {}).get("strategy_id") or "",
-                "execution_status": "failed",
-                "failure_reason": reason,
-                "metrics": {},
-                "baseline_metrics": None,
-                "historical_reference": None,
-                "thresholds": self.config.thresholds or None,
-            }
-            feedback, monitoring_agent = self._monitor(
-                monitoring_input, llm=None, external_llm=True,
-                bus=bus, sender="optimization_decision")
-            return {
-                "agent": monitoring_agent,
-                "execution": {
-                    "execution_status": "failed",
-                    "failure_reason": reason,
-                    "metrics": {},
-                    "baseline_metrics": None,
-                    "timestamp": None,
-                },
-                "monitoring": feedback,
-                "monitoring_reference": None,
-                "monitoring_input": monitoring_input,
-                "execution_ms": 0.0,
-                "monitoring_ms": 0.0,
-            }
-
     # ------------------------------------------------------------------
     # 单查询闭环
     # ------------------------------------------------------------------
+    def run_task(self, **inputs) -> list:
+        """Forward raw inputs to Agent 1 in plan-agent mode."""
+        from mataof.plan_agent_runner import run_plan_task
+        with self._dual_query_lock:
+            return run_plan_task(self, **inputs)
+
     def run_query(self, query: str, query_id: str = "", source: str = "",
                   sampling: Optional[dict] = None) -> dict:
         """执行一次完整闭环，返回追踪记录（也写入 results_dir）。
@@ -854,6 +991,9 @@ class PipelineRunner:
         优化机制各行为成本（分析/检索/决策/监控/入库分项 + 合计）与端到端
         （end_to_end_ms，请求进入 → 查询结果就绪）。纯 runner 计时，不碰 Agent 输出。
         """
+        if self._plan_agent_mode:
+            return self.run_task(items=[{'query': query, 'query_id': query_id,
+                                         'source': source, 'sampling': sampling}])[0]
         t_entry = time.perf_counter()
         with self._seq_lock:
             self._seq += 1
@@ -877,6 +1017,8 @@ class PipelineRunner:
             llm_qa = None if self._llm_decide else llm
             llm_post = llm_qa
             llm_km = None
+        if self.ablation["no_monitoring_feedback"]:
+            llm_post = llm_km = None
 
         # 单查询消息总线：任一 Agent 启用时，主链路通过总线调用各 Agent 端点。
         bus_ctx = {
@@ -935,20 +1077,29 @@ class PipelineRunner:
         planning.setdefault("max_parallelism", self.config.plan_max_parallelism)
         planning.setdefault("min_saving_ms", self.config.plan_min_saving_ms)
         planning.setdefault("min_saving_ratio", self.config.plan_min_saving_ratio)
+        if self.ablation["no_query_analysis"]:
+            planning["enabled"] = True
+            planning["baseline_only"] = True
+        if self._cost_model_version=='evidence_v2':
+            from mataof.agents.optimization_decision.plans.calibration import matching_profiles
+            planning['calibration_profiles']=matching_profiles(self._cost_calibration,query,analysis,
+                                                               self.config.database_state)
         decision_input = {
             "query_id": query_id,
             "query": query,
             "query_analysis": analysis,
             "database_state": self.config.database_state,
             "system_state": self.config.system_state,
-            "historical_records": km_result.get("matched_records_for_decision") or [],
+            "historical_records": ([] if self.ablation["no_knowledge"] else
+                                   km_result.get("matched_records_for_decision") or []),
             # 非空外部配置覆盖 Agent 内置候选生成；缺失 → Agent 按查询生成
             "candidate_strategies": self.config.candidate_strategies,
             "baseline_strategy": self.config.baseline_strategy,
             "reference_time": self.config.reference_time,
             "llm_preference_bonus": bool((self.config.llm or {}).get("preference_bonus")),
             # D1：策略评价表（反馈驱动的动态权重，来自 KM 检索输出）
-            "strategy_evaluations": km_result.get("strategy_evaluations"),
+            "strategy_evaluations": ({} if self.ablation["no_knowledge"] else
+                                     km_result.get("strategy_evaluations")),
             "eval_prior_strength": self.config.eval_prior_strength,
             "eval_min_count": self.config.eval_min_count,
             # 计划生成是决策 Agent 的固有步骤；这里只提供事实输入与执行上限
@@ -958,7 +1109,7 @@ class PipelineRunner:
         agent_meta = None
         em_agent_meta = None
         if self.config.fixed_strategy:
-            decision = self._fixed_decision(analysis, query_id)
+            decision = self._fixed_decision(analysis, query_id, source)
             t_decision = time.perf_counter()
             execution_info = self._execute_and_monitor(
                 decision, query, query_id, analysis,
@@ -971,50 +1122,12 @@ class PipelineRunner:
             # Agent 闭环：决策 → 执行 → 观察 →（退化时）重规划 → 终止。
             historical_records = km_result.get("matched_records_for_decision") or []
 
-            def recall_evidence() -> dict:
-                """OD → KM：证据为空时请求一次更宽的历史检索。"""
-                payload, error = self._bus_request(
-                    bus, "optimization_decision", "knowledge_memory",
-                    "recall",
-                    {"query_id": query_id,
-                     "max_records": self._recall_max_records(),
-                     "reason": "empty_evidence"})
-                if error is not None:
-                    return {"ok": False, "error": error,
-                            "historical_records": []}
-                retrieval = payload.get("retrieval") or {}
-                meta = payload.get("agent")
-                return {
-                    "ok": True,
-                    "historical_records":
-                        retrieval.get("matched_records_for_decision") or [],
-                    "retrieval": {
-                        "matched_count":
-                            len(retrieval.get("matched_records") or []),
-                        "usable_count":
-                            len(retrieval.get(
-                                "matched_records_for_decision") or []),
-                        "knowledge_confidence":
-                            retrieval.get("knowledge_confidence"),
-                        "truncated": retrieval.get("truncated"),
-                    },
-                    # 补充检索也是一次 Agent 运行，摘要写入 evidence_recall
-                    "agent": ({
-                        "steps": meta.get("steps"),
-                        "terminated_by": meta.get("terminated_by"),
-                        "retrieval_termination":
-                            meta.get("retrieval_termination"),
-                        "final_max_records": meta.get("final_max_records"),
-                        "retrieval_ms_total": meta.get("retrieval_ms_total"),
-                    } if isinstance(meta, dict) else None),
-                }
-
             agent_out = run_agent(
                 decision_input,
-                execute=lambda decision: self._agent_execute_tool(
-                    decision, query, query_id, analysis, historical_records,
-                    bus=bus),
-                recall=recall_evidence if bus is not None else None,
+                execute=partial(execute_decision, self, query=query, query_id=query_id,
+                                analysis=analysis, historical_records=historical_records, bus=bus),
+                recall=(partial(request_evidence, self._bus_request, bus, query_id, self._recall_max_records)
+                        if bus is not None and not self.ablation["no_knowledge"] else None),
                 agent_config=self.agent_config,
                 llm=llm, llm_decide=self._llm_decide,
             )
@@ -1080,7 +1193,9 @@ class PipelineRunner:
         elif self._agents_llm_shared and llm_post is not None:
             feedback["llm_analysis"] = self._post_llm_skipped()
         elif self._agents_llm_shared:
-            reason = ("EM Agent 未启用，跳过执行后监控 LLM 解读"
+            reason = ("D5 no_monitoring_feedback：跳过EM解读与KM经验总结"
+                      if self.ablation["no_monitoring_feedback"] else
+                      "EM Agent 未启用，跳过执行后监控 LLM 解读"
                       if llm_km is not None
                       else "EM/KM Agent 均未启用，跳过执行后 LLM 调用")
             feedback["llm_analysis"] = {
@@ -1110,6 +1225,11 @@ class PipelineRunner:
             "system_state": self.config.system_state,
             "timestamp": execution.get("timestamp"),
         }
+        if self._cost_model_version=='evidence_v2':
+            attempts=(agent_meta or {}).get('attempts')
+            feedback_input['cost_execution']={'status':execution.get('execution_status'),
+                'metrics':execution.get('metrics') or {},
+                'attempts':len(attempts) if isinstance(attempts,list) and attempts else 1}
         knowledge_update = None
         if bus is not None:
             bus_ctx["feedback_input"] = feedback_input
@@ -1153,6 +1273,7 @@ class PipelineRunner:
             "sampling": sampling,      # 每文件采样说明（无采样为 None）
             # 控制流/LLM 口径（2×2 实验聚合用；每个 trace 自描述，避免配置漂移）
             "control_flow": self._control_flow_label(),
+            "ablation": dict(self.ablation),
             "llm_enabled": self.llm is not None,
             "llm_shared": self._agents_llm_shared,
             "decision_mode": (self.config.llm or {}).get("decision_mode"),
@@ -1218,7 +1339,9 @@ class PipelineRunner:
             # 异步 LLM 推理补写耗时（同步模式/未采样 → None；不计入端到端）
             "llm_backfill_ms": None,
         }
+        trace_started = time.perf_counter()
         trace_path = self._write_trace(trace)
+        trace["overhead"]["trace_write_ms"] = ms(trace_started, time.perf_counter())
         if trace_path:
             with self._seq_lock:
                 self._trace_paths[query_id] = trace_path
@@ -1312,8 +1435,9 @@ class PipelineRunner:
             return
         try:
             tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            encoded = json.dumps(trace, ensure_ascii=False, separators=(",", ":"))
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(trace, f, ensure_ascii=False, indent=2)
+                f.write(encoded)
             os.replace(tmp, path)
         except OSError:
             pass
@@ -1384,6 +1508,13 @@ class PipelineRunner:
         - 异步模式 / 无 LLM：主链路为 CPU 密集（GIL 串行化），workers>1
           实测反而更慢（29k 库 896ms→2215ms/条）→ 自动降级为 1 并提示。
         """
+        if self._plan_agent_mode:
+            traces = self.run_task(items=[{'query': sql, 'source': source, 'sampling': sampling}
+                                          for sql in statements], progress_fn=progress_fn)
+            if drain_llm:
+                self.wait_llm_tasks()
+            self.km.store.flush()
+            return traces
         workers = max(1, int(workers))
         if workers > 1 and self._llm_async:
             print(f"[runner] 注意：异步 LLM 模式下主链路为 CPU 密集工作，"
@@ -1425,6 +1556,13 @@ class PipelineRunner:
         progress_fn：每条查询完成回调（tqdm 进度条）。
         drain_llm：结束后是否排空异步增强（多文件连续运行时传 False）。
         """
+        if self._plan_agent_mode:
+            traces = self.run_task(files=[path], per_file_limit=per_file_limit,
+                                   sample_mode=sample_mode, sample_seed=sample_seed, progress_fn=progress_fn)
+            if drain_llm:
+                self.wait_llm_tasks()
+            self.km.store.flush()
+            return traces
         source = os.path.basename(path)
         limit = per_file_limit if per_file_limit is not None else self.config.per_file_limit
         mode = sample_mode if sample_mode is not None else self.config.sample_mode
@@ -1462,8 +1600,24 @@ class PipelineRunner:
     # ------------------------------------------------------------------
     # D3：固定策略对照（Baseline 2，跳过决策 Agent）
     # ------------------------------------------------------------------
-    def _fixed_decision(self, analysis: dict, query_id: str) -> dict:
+    def _fixed_decision(self, analysis: dict, query_id: str, source: str = "") -> dict:
         """构造固定策略的决策输出（决策链路其余部分复用，保证口径一致）。"""
+        strategy = self.config.fixed_strategy or {}
+        if "small_q01_device2" in strategy:
+            return self._small_q01_decision(analysis, query_id, source,
+                                            strategy["small_q01_device2"])
+        fixed_plan = strategy.get('execution_plan')
+        if fixed_plan is not None:
+            from mataof.agents.optimization_decision.plans.descriptor import validate_plan_dict
+            from mataof.plan_agent_runner import decision_from_plan
+            checked, error = validate_plan_dict(fixed_plan)
+            if checked is None:
+                raise ValueError(error)
+            return decision_from_plan(checked, query_id, source='fixed_policy',
+                reason=(self.config.fixed_strategy or {}).get('reason', 'Preselected fixed action'))
+        device_parts = (self.config.fixed_strategy or {}).get("device_parts")
+        if device_parts is not None:
+            return self._fixed_partition_decision(analysis, query_id, device_parts)
         from mataof.schemas import optimization_decision_output_template
         from mataof.agents.optimization_decision.catalog import (
             DIMENSIONS, NOT_APPLICABLE, STRATEGY_CATALOG,
@@ -1507,11 +1661,98 @@ class PipelineRunner:
         out["overall_confidence"] = 1.0
         return out
 
+    def _small_q01_decision(self, analysis: dict, query_id: str, source: str,
+                            enabled: bool) -> dict:
+        from mataof.agents.optimization_decision.plans.generator import (
+            build_plan_candidates, inspect_query,
+        )
+        from mataof.plan_agent_runner import decision_from_plan
+
+        query = analysis["query"]
+        plan_id = "baseline_single_df"
+        if enabled is True and source == "q01_range_scan.sql":
+            info = inspect_query(query, analysis, None)
+            if (info.shape == "raw_scan" and info.time_range and info.from_paths
+                    and all(re.fullmatch(r"root\.small_scale\.g_\d+\.d_\d+", path)
+                            for path in info.from_paths)):
+                plan_id = "raw_device_split_2"
+        plans = build_plan_candidates(query, analysis, max_parallelism=2)
+        native = plans[0]
+        plan = next((p for p in plans if p["plan_id"] == plan_id
+                     and p["equivalence"] == "exact"), native)
+        if plan is not native:
+            plan["exec_params"]["fetch_size"] = 4096
+        return decision_from_plan(plan, query_id, source="native" if plan is native else "fixed_policy")
+
+    def _fixed_partition_decision(self, analysis: dict, query_id: str, parts: int) -> dict:
+        """只选择显式指定的合法exact设备分片，不进行成本排名。"""
+        from mataof.schemas import optimization_decision_output_template
+        from mataof.agents.optimization_decision.plans.generator import build_plan_candidates
+        from mataof.agents.optimization_decision.plans.descriptor import validate_plan_dict
+        from mataof.agents.optimization_decision.plans.integration import dimension_overrides, plan_summary
+        if type(parts) is not int or parts not in (5, 10):
+            raise ValueError("固定设备分片数仅支持5或10")
+        plans = build_plan_candidates(analysis.get("query") or "", analysis,
+                                      self.device_inventory, self.config.plan_max_parallelism)
+        plan = next((p for p in plans if p.get("equivalence") == "exact"
+                     and (p.get("partition") or {}).get("key") == "device"
+                     and p["partition"].get("parts") == parts
+                     and len(p.get("subqueries") or []) == parts), None)
+        if plan is None:
+            # CLI批量文件会在异常处终止，先保全此前已执行但尚未批量提交的事实。
+            self.km.store.flush()
+            raise ValueError(f"fix{parts}：当前查询没有合法exact设备{parts}分片计划；未替换为Native")
+        checked, error = validate_plan_dict(plan)
+        if checked is None:
+            raise ValueError(f"fix{parts}计划结构校验失败：{error}")
+        out = optimization_decision_output_template()
+        out["query_id"] = query_id
+        out["decision"].update(dimension_overrides(checked, True, 1.0))
+        out["decision"]["plan"] = {
+            "strategy": checked["plan_id"], "family": checked["family"],
+            "reason": f"显式固定exact设备{parts}分片；不进行成本选择", "confidence": 1.0,
+            "equivalent_sql": None, "risk": checked.get("risk"),
+        }
+        sid = "|".join(f"{dim}={out['decision'][dim]['strategy']}" for dim in ("alignment", "fetch_size"))
+        out["selected_strategy"].update({
+            "strategy_id": f"{sid}|plan={checked['plan_id']}", "execution_plan": checked,
+            "strategy_parameters": {"fetch_size": checked["exec_params"]["fetch_size"],
+                                    "plan": plan_summary(checked)}, "equivalent_sql": None,
+        })
+        out["decision_status"] = "fixed_strategy"
+        out["overall_confidence"] = 1.0
+        out["notes"] = [f"fix{parts}：固定设备分片；沿用执行、监控和知识入库流程"]
+        return out
+
     # ------------------------------------------------------------------
     # 知识库统计
     # ------------------------------------------------------------------
     def stats(self) -> dict:
         return self.km.stats()
+
+    def flush_dual_agent(self, *, closing=False) -> dict:
+        if self.dual_session is None:
+            return {'pending': 0, 'jobs': 0, 'learning_cost_ms': 0.0, 'llm_calls': 0}
+        result = self.dual_session.flush_learning(closing=closing)
+        if result.get('update') is not None and self.config.results_dir:
+            directory = os.path.join(self.config.results_dir, 'learning')
+            os.makedirs(directory, exist_ok=True)
+            path = os.path.join(directory, f'drain-{time.time_ns()}.json')
+            with open(path, 'x', encoding='utf-8') as stream:
+                json.dump(result, stream, ensure_ascii=False)
+            result['artifact'] = path
+        return result
+
+    def close(self) -> None:
+        self.flush_dual_agent(closing=True)
+        self.km.store.flush()
+        self.stop_llm_executor()
+        if self.dual_session is not None:
+            self.dual_session.close()
+        if hasattr(self.km.store, 'close'):
+            self.km.store.close()
+        if hasattr(self.executor, 'close'):
+            self.executor.close()
 
     def retrieve(self, query: str, query_id: str = "") -> dict:
         """只做检索（不执行、不入库），用于检查历史知识。"""
@@ -1620,12 +1861,28 @@ class PipelineRunner:
         query_id = trace["query_id"]
         # 完整追踪记录（防同名覆盖：已存在则追加序号，绝不覆盖历史结果）
         base = os.path.join(self.config.results_dir, query_id)
+        encoded = json.dumps(trace, ensure_ascii=False, separators=(",", ":"))
         path, n = f"{base}.json", 1
-        while os.path.exists(path):
-            n += 1
-            path = f"{base}-{n}.json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(trace, f, ensure_ascii=False, indent=2)
+        while True:
+            try:
+                stream = open(path, "x", encoding="utf-8")
+            except FileExistsError:
+                n += 1
+                path = f"{base}-{n}.json"
+                continue
+            try:
+                with stream:
+                    if stream.write(encoded) != len(encoded):
+                        raise OSError("追踪记录写入不完整")
+            except BaseException as write_error:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    raise RuntimeError(f"追踪写入失败且清理失败：{cleanup_error}") from write_error
+                raise
+            break
         # 汇总行（追加，实验分析用；含 D8 各阶段成本与端到端）
         decision = trace.get("decision") or {}
         mon = trace.get("monitoring") or {}
@@ -1649,6 +1906,7 @@ class PipelineRunner:
             "llm_enabled": trace.get("llm_enabled"),
             "llm_shared": trace.get("llm_shared"),
             "decision_mode": trace.get("decision_mode"),
+            "dual_agent": trace.get("dual_agent"),
             "query_type": (trace.get("analysis") or {}).get("query_type"),
             "strategy_id": (decision.get("selected_strategy") or {}).get("strategy_id"),
             "decision_status": decision.get("decision_status"),
@@ -1658,14 +1916,20 @@ class PipelineRunner:
             "plan_fallback": metrics.get("plan_fallback"),
             "execution_status": mon.get("execution_status"),
             "performance_assessment": mon.get("performance_assessment"),
+            "monitoring_error": mon.get("monitoring_error"),
             "anomaly_count": len(mon.get("anomalies") or []),
             "response_time_ms": metrics.get("response_time_ms"),
+            "result_mode": metrics.get("result_mode"),
+            "execution_timing": metrics.get("execution_timing"),
             "baseline_response_time_ms": (
                 (trace.get("execution") or {}).get("baseline_metrics") or {}
             ).get("response_time_ms"),
             # Agent 闭环（未启用 → null）
             "agent_steps": agent.get("steps"),
             "agent_attempts": len(agent.get("attempts") or []),
+            "agent_successful_degraded_policy": agent.get("successful_degraded_policy"),
+            "agent_deferred_replan": any(
+                a.get("replan_deferred") for a in agent.get("attempts") or []),
             "agent_terminated_by": agent.get("terminated_by"),
             # 四 Agent 运行时（未启用 → [] / 0）；OD 的补充检索也计入总步数
             "agents_enabled": sorted(agent_meta_map.keys()),
@@ -1684,6 +1948,7 @@ class PipelineRunner:
             "agent_steps_by_agent": action_profile["agent_steps_by_agent"],
             "agent_terminations": action_profile["agent_terminations"],
             "agent_triggers": trigger_profile,
+            "ablation": trace.get("ablation", {}),
             # D8：优化机制各阶段成本 + 端到端（run_log 供轮次汇总聚合）
             "analysis_ms": ov.get("analysis_ms"),
             "retrieval_ms": ov.get("retrieval_ms"),
@@ -1692,7 +1957,15 @@ class PipelineRunner:
             "post_llm_ms": ov.get("post_llm_ms"),
             "knowledge_update_ms": ov.get("knowledge_update_ms"),
             "pipeline_overhead_ms": ov.get("pipeline_overhead_ms"),
+            "main_execution_ms": ov.get("main_execution_ms"),
+            "paired_native_validation_ms": ov.get("paired_native_validation_ms"),
+            "paired_native_count": ov.get("paired_native_count"),
+            "paired_native_execution_ms": ov.get("paired_native_execution_ms"),
+            "paired_native_auxiliary_ms": ov.get("paired_native_auxiliary_ms"),
             "end_to_end_ms": ov.get("end_to_end_ms"),
+            "wall_end_to_end_ms": ov.get("wall_end_to_end_ms"),
+            "trace_ready_ms": ov.get("trace_ready_ms"),
+            "learning_ms": ov.get("learning_ms"),
             "cpu_utilization": metrics.get("cpu_utilization"),
             "cpu_utilization_peak": metrics.get("cpu_utilization_peak"),
             "memory_utilization": metrics.get("memory_utilization"),
@@ -1738,6 +2011,8 @@ def load_config_file(path: str) -> RunnerConfig:
         thresholds=data.get("thresholds") or {},
         reference_time=data.get("reference_time"),
         llm=data.get("llm"),
+        llm_required=bool(data.get('llm_required', False)),
+        dual_agent=data.get('dual_agent') or {},
         per_file_limit=data.get("per_file_limit"),
         sample_mode=str(data.get("sample_mode") or "seq"),
         sample_seed=int(data.get("sample_seed") or 42),
@@ -1753,6 +2028,7 @@ def load_config_file(path: str) -> RunnerConfig:
         planning=data.get("planning") or {},
         agent=data.get("agent") or {},
         agents=data.get("agents") or {},
+        ablation=data.get("ablation", {}),
         plan_max_parallelism=int(data.get("plan_max_parallelism") or 8),
         plan_min_saving_ms=(float(data["plan_min_saving_ms"])
                             if data.get("plan_min_saving_ms") is not None else None),

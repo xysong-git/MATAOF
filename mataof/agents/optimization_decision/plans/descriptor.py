@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
+import json
 from typing import Any, Optional
 
 PLAN_FAMILIES = (
@@ -50,6 +52,7 @@ EQUIVALENCE_KINDS = ("exact", "content_equivalent")
 RISK_LEVELS = ("low", "medium", "high")
 MAX_SUBQUERIES = 256
 MAX_PLAN_ID_LEN = 128
+COMPILER_VERSION = "interval_v2"
 
 
 @dataclass(frozen=True)
@@ -84,14 +87,14 @@ class PartitionSpec:
     window_interval_ms: Optional[int] = None
 
     def to_dict(self) -> dict:
-        data = asdict(self)
-        if data.get("time_bounds") is not None:
-            data["time_bounds"] = list(data["time_bounds"])
-        if data.get("boundaries") is not None:
-            data["boundaries"] = list(data["boundaries"])
-        if data.get("device_groups") is not None:
-            data["device_groups"] = [list(g) for g in data["device_groups"]]
-        return data
+        # The frozen spec contains immutable tuples/scalars. Materialize each
+        # mutable output list once, rather than asdict-copying every device first.
+        return {"key": self.key, "parts": self.parts, "assignment": self.assignment,
+                "time_bounds": list(self.time_bounds) if self.time_bounds is not None else None,
+                "boundaries": list(self.boundaries) if self.boundaries is not None else None,
+                "device_groups": [list(g) for g in self.device_groups]
+                    if self.device_groups is not None else None,
+                "window_interval_ms": self.window_interval_ms}
 
 
 @dataclass(frozen=True)
@@ -167,7 +170,9 @@ class PlanDescriptor:
 
 
 def _string_list(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+    # Keep the same isinstance contract (including str subclasses), but avoid
+    # a Python generator frame for every device/column in wide plans.
+    return isinstance(value, list) and all(map(str.__instancecheck__, value))
 
 
 def _positive_int(value: Any) -> bool:
@@ -371,9 +376,55 @@ def validate_plan_dict(plan: Any) -> tuple[Optional[dict], Optional[str]]:
     cost_prior = plan.get("cost_prior", {})
     if not isinstance(cost_prior, dict):
         return None, "cost_prior 不是对象"
+    if "plan_key" in plan:
+        if plan.get("compiler_version") != COMPILER_VERSION:
+            return None, "未知资源计划编译器版本"
+        if (parallel not in (1, 2, 4) or parallel > len(subqueries)
+                or fetch_size not in (1024, 4096, 10000)):
+            return None, "资源计划超出并发/批次档位"
+        try:
+            actual, template = action_key(plan), template_key(plan)
+        except (TypeError, ValueError):
+            return None, "资源计划包含不可序列化动作字段"
+        if plan["plan_key"] != actual or plan.get("template_key") != template:
+            return None, "资源计划动作/模板身份不匹配"
     return plan, None
 
 
 def plan_signature(plan: dict) -> str:
-    """计划的知识库签名键：family|plan_id（与 query_type 组合使用）。"""
-    return f"{plan.get('family') or 'unknown'}|{plan.get('plan_id') or 'unknown'}"
+    """Full identity for resource plans; preserve legacy record keys."""
+    identity = plan.get("plan_key") or plan.get("plan_id") or "unknown"
+    return f"{plan.get('family') or 'unknown'}|{identity}"
+
+
+def _digest(value: dict) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                    separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def action_key(plan: dict) -> str:
+    """Identity of the complete executable action, excluding scores and prose."""
+    return _digest({key: plan.get(key) for key in (
+        "compiler_version", "plan_id", "family", "query_shape", "subqueries", "partition",
+        "aggregation", "rewrite", "exec_params", "merge", "equivalence", "requirements")})
+
+
+def template_key(plan: dict) -> str:
+    """Structural/resource identity without query literals or device names.
+
+    This is a retrieval key, not permission to transfer absolute latency. Rules
+    still require their query, dataset, environment and output-contract scope.
+    """
+    partition, merge = plan.get("partition") or {}, plan.get("merge") or {}
+    return _digest({
+        "compiler_version": plan.get("compiler_version"),
+        "family": plan.get("family"), "query_shape": plan.get("query_shape"),
+        "parts": len(plan.get("subqueries") or []),
+        "partition": {k: partition.get(k) for k in
+                      ("key", "parts", "assignment", "window_interval_ms")},
+        "aggregation": plan.get("aggregation"), "rewrite": plan.get("rewrite"),
+        "exec_params": plan.get("exec_params"),
+        "merge": {k: merge.get(k) for k in
+                  ("mode", "axis", "kind", "sort_by_time", "descending", "time_parts")},
+        "equivalence": plan.get("equivalence"),
+    })

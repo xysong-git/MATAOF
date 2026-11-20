@@ -6,6 +6,8 @@
 统计口径（全部可验证）：
 - 延迟统计：本批次 execution_status=success 且 response_time_ms 有效的样本；
   样本不足 2 条时百分位如实置 null；
+- 主执行累计：所有状态下多轮执行的累计成本（含失败、重试、回退），
+  额外 Native 配对与值比较单列；双 Agent 端到端剔除该对照成本，原始墙钟单列；
 - 决策开销（D8）：trace["overhead"] 各阶段成本（分析/检索/决策/监控/入库）按
   "每条平均" 归因（成本口径，不出分位数）；端到端（进入→结果）为延迟口径
   （avg/min/max/P50/P95/P99）；不按执行状态过滤——失败/超时同样有优化开销；
@@ -90,10 +92,18 @@ def batch_summary(traces: list, total_time_s: Optional[float] = None) -> dict:
             "execution": {"success": 0, "failed": 0, "timeout": 0, "unknown": 0,
                           "success_rate": None},
             "latency_ms": latency_stats([]),
+            "main_execution_ms": latency_stats([]),
+            "paired_native_validation_ms": cost_stats([]),
+            "paired_native_count": 0,
+            "paired_native_execution_ms": {**cost_stats([]), "paired_samples": 0,
+                                           "per_pair_avg_ms": None},
+            "paired_native_auxiliary_ms": cost_stats([]),
+            "decision_llm_latency_ms": latency_stats([]),
             "baseline_latency_ms": latency_stats([]),
             # D8：优化机制各阶段成本 + 端到端（空批次 → 无样本，如实 null）
             "stage_cost_ms": {"samples": 0},
             "end_to_end_ms": latency_stats([]),
+            "wall_end_to_end_ms": latency_stats([]),
             "net_overhead_ms": None,
             "assessment_distribution": {},
         }
@@ -103,10 +113,19 @@ def batch_summary(traces: list, total_time_s: Optional[float] = None) -> dict:
     latency_samples: list = []
     baseline_samples: list = []
     e2e_samples: list = []
+    wall_e2e_samples: list = []
+    main_execution_samples: list = []
+    paired_validation_samples: list = []
+    native_execution_samples: list = []
+    native_auxiliary_samples: list = []
+    native_count = native_timed_count = 0
+    decision_llm_samples: list = []
     stage_samples: dict = {k: [] for k in (
         "analysis_ms", "retrieval_ms", "decision_ms", "monitoring_ms",
         "post_llm_ms", "knowledge_update_ms", "pipeline_overhead_ms",
         "llm_backfill_ms")}
+    if all(t.get("control_flow") == "dual_agent" for t in traces):
+        stage_samples["learning_ms"] = []
     assessments: dict = {}
     cpu_samples: list = []
     cpu_peak_samples: list = []
@@ -134,6 +153,24 @@ def batch_summary(traces: list, total_time_s: Optional[float] = None) -> dict:
             baseline_samples.append(float(b_lat))
         # D8：各阶段成本/端到端（runner 墙钟；不按执行状态过滤——失败/超时也有开销）
         ov = t.get("overhead") or {}
+        for key, samples in (("main_execution_ms", main_execution_samples),
+                             ("paired_native_validation_ms", paired_validation_samples)):
+            v = ov.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                samples.append(float(v))
+        native_count += ov.get("paired_native_count") or 0
+        v = ov.get("paired_native_execution_ms")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            native_execution_samples.append(float(v))
+            native_timed_count += ov["paired_native_count"]
+        v = ov.get("paired_native_auxiliary_ms")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            native_auxiliary_samples.append(float(v))
+        for call in (t.get("dual_agent") or {}).get("llm_calls", []):
+            v = call.get("latency_ms")
+            if (call.get("request_sent") is not False and not call.get("cache_hit")
+                    and isinstance(v, (int, float)) and not isinstance(v, bool)):
+                decision_llm_samples.append(float(v))
         for key in stage_samples:
             v = ov.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -141,6 +178,9 @@ def batch_summary(traces: list, total_time_s: Optional[float] = None) -> dict:
         v = ov.get("end_to_end_ms")
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             e2e_samples.append(float(v))
+        v = ov.get("wall_end_to_end_ms")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            wall_e2e_samples.append(float(v))
         a = mon.get("performance_assessment") or "insufficient_evidence"
         assessments[a] = assessments.get(a, 0) + 1
 
@@ -153,6 +193,13 @@ def batch_summary(traces: list, total_time_s: Optional[float] = None) -> dict:
             total_time_s = (max(stamps) - min(stamps)) / 1000.0
 
     success = status_counts.get("success", 0)
+    stage_cost_ms = {"samples": len(stage_samples["pipeline_overhead_ms"])}
+    for key, samples in stage_samples.items():
+        name = "pipeline_total_ms" if key == "pipeline_overhead_ms" else key
+        stage_cost_ms[name] = cost_stats(samples)
+    native_execution = {**cost_stats(native_execution_samples), "paired_samples": native_timed_count,
+                        "per_pair_avg_ms": (round(sum(native_execution_samples)/native_timed_count, 2)
+                                            if native_timed_count else None)}
     return {
         "total_queries": total,
         "total_time_s": round(total_time_s, 2) if total_time_s is not None else None,
@@ -166,20 +213,17 @@ def batch_summary(traces: list, total_time_s: Optional[float] = None) -> dict:
             "success_rate": round(success / total, 4),
         },
         "latency_ms": latency_stats(latency_samples),
+        "main_execution_ms": latency_stats(main_execution_samples),
+        "paired_native_validation_ms": cost_stats(paired_validation_samples),
+        "paired_native_count": native_count,
+        "paired_native_execution_ms": native_execution,
+        "paired_native_auxiliary_ms": cost_stats(native_auxiliary_samples),
+        "decision_llm_latency_ms": latency_stats(decision_llm_samples),
         "baseline_latency_ms": latency_stats(baseline_samples),
         # D8：优化机制各阶段成本（每条平均，成本归因）与端到端
-        "stage_cost_ms": {
-            "samples": len(stage_samples["pipeline_overhead_ms"]),
-            "analysis_ms": cost_stats(stage_samples["analysis_ms"]),
-            "retrieval_ms": cost_stats(stage_samples["retrieval_ms"]),
-            "decision_ms": cost_stats(stage_samples["decision_ms"]),
-            "monitoring_ms": cost_stats(stage_samples["monitoring_ms"]),
-            "post_llm_ms": cost_stats(stage_samples["post_llm_ms"]),
-            "knowledge_update_ms": cost_stats(stage_samples["knowledge_update_ms"]),
-            "pipeline_total_ms": cost_stats(stage_samples["pipeline_overhead_ms"]),
-            "llm_backfill_ms": cost_stats(stage_samples["llm_backfill_ms"]),
-        },
+        "stage_cost_ms": stage_cost_ms,
         "end_to_end_ms": latency_stats(e2e_samples),
+        "wall_end_to_end_ms": latency_stats(wall_e2e_samples),
         "net_overhead_ms": net_overhead(e2e_samples, baseline_samples),
         "resource_utilization": {   # 开题报告 3.5：平均与峰值口径
             "cpu": resource_stats(cpu_samples),
@@ -211,6 +255,27 @@ def format_batch_summary(s: dict, title: str = "执行汇总（本批次）") ->
         f"max {l['max_ms']}ms | P50 {l['p50_ms']}ms | P95 {l['p95_ms']}ms | P99 {l['p99_ms']}ms"
     )
     bl = s["baseline_latency_ms"]
+    main = s.get("main_execution_ms") or {}
+    if main.get("samples"):
+        lines.append(
+            f"主执行累计（全部状态，含失败/重试/回退，不含额外配对，样本 {main['samples']}）: "
+            f"avg {main['avg_ms']}ms | P50 {main['p50_ms']}ms | "
+            f"P95 {main['p95_ms']}ms | P99 {main['p99_ms']}ms")
+    paired = s.get("paired_native_validation_ms") or {}
+    if paired.get("samples"):
+        native = s.get("paired_native_execution_ms") or {}
+        counts = f"，Native 对照执行 {s['paired_native_count']} 次" if native.get("samples") else ""
+        lines.append(f"额外 Native 配对与校验（输入 {paired['samples']} 条{counts}，每条均摊）: "
+                     f"{paired['avg_ms']}ms")
+        if native.get("samples"):
+            per_pair = (f"，每次平均 {native['per_pair_avg_ms']}ms"
+                        if native["paired_samples"] else "")
+            lines.append(f"Native 原 SQL 完整执行（有完整拆分记录的输入 {native['samples']} 条）: "
+                         f"每条均摊 {native['avg_ms']}ms；完整对照 {native['paired_samples']} 次{per_pair}")
+        auxiliary = s.get("paired_native_auxiliary_ms") or {}
+        if auxiliary.get("samples"):
+            lines.append(f"配对附加成本（结果校验、采样等，输入 {auxiliary['samples']} 条，每条均摊）: "
+                         f"{auxiliary['avg_ms']}ms")
     if bl["samples"]:
         lines.append(
             f"baseline 延迟（样本 {bl['samples']}）: avg {bl['avg_ms']}ms | "
@@ -220,13 +285,18 @@ def format_batch_summary(s: dict, title: str = "执行汇总（本批次）") ->
     sc = s.get("stage_cost_ms") or {}
     if sc.get("samples"):
         parts = []
-        for key, label in (("analysis_ms", "分析"), ("retrieval_ms", "检索"),
-                           ("decision_ms", "决策"), ("monitoring_ms", "监控"),
+        retrieval_label = "监控历史检索" if "learning_ms" in sc else "检索"
+        learning_avg = sc.get("learning_ms", {}).get("avg_ms")
+        for key, label in (("analysis_ms", "分析"), ("retrieval_ms", retrieval_label),
+                           ("decision_ms", "决策阶段（含模型与宿主处理）"), ("monitoring_ms", "监控"),
                            ("post_llm_ms", "执行后LLM"),
                            ("knowledge_update_ms", "入库")):
             st = sc.get(key) or {}
             if st.get("avg_ms") is not None:
-                parts.append(f"{label} {st['avg_ms']}ms")
+                part = f"{label} {st['avg_ms']}ms"
+                if key == "knowledge_update_ms" and learning_avg is not None:
+                    part += f"（其中批内学习 {learning_avg}ms）"
+                parts.append(part)
         tot = sc.get("pipeline_total_ms") or {}
         if tot.get("avg_ms") is not None:
             parts.append(f"合计 {tot['avg_ms']}ms")
@@ -236,12 +306,30 @@ def format_batch_summary(s: dict, title: str = "执行汇总（本批次）") ->
         if lb.get("samples"):
             lines.append(f"LLM 推理·异步补写（每条平均，样本 {lb['samples']}）: "
                          f"{lb['avg_ms']}ms（不计入端到端）")
+    decision_llm = s.get("decision_llm_latency_ms") or {}
+    if decision_llm.get("samples"):
+        lines.append(f"决策 LLM 请求（{decision_llm['samples']} 次，含重新决策/重试，按调用平均）: "
+                     f"{decision_llm['avg_ms']}ms")
+    if "learning" in s:
+        learning = s["learning"]
+        updates = learning.get("updates")
+        if updates is None:
+            updates = [learning["update"]] if learning.get("update") is not None else []
+        seconds = sum(job["learning_cost_ms"] for job in updates) / 1000
+        lines.append(f"批末学习 {seconds:.2f}s（{len(updates)} 个任务）")
     e2e = s.get("end_to_end_ms") or {}
+    wall_e2e = s.get("wall_end_to_end_ms") or {}
+    e2e_scope = "，不含额外对照" if wall_e2e.get("samples") else ""
     if e2e.get("samples"):
         lines.append(
-            f"端到端（进入→结果，样本 {e2e['samples']}）: avg {e2e['avg_ms']}ms | "
+            f"端到端（进入→结果{e2e_scope}，样本 {e2e['samples']}）: avg {e2e['avg_ms']}ms | "
             f"min {e2e['min_ms']}ms | max {e2e['max_ms']}ms | "
             f"P50 {e2e['p50_ms']}ms | P95 {e2e['p95_ms']}ms | P99 {e2e['p99_ms']}ms")
+    if wall_e2e.get("samples"):
+        lines.append(
+            f"端到端墙钟（含额外对照，样本 {wall_e2e['samples']}）: avg {wall_e2e['avg_ms']}ms | "
+            f"min {wall_e2e['min_ms']}ms | max {wall_e2e['max_ms']}ms | "
+            f"P50 {wall_e2e['p50_ms']}ms | P95 {wall_e2e['p95_ms']}ms | P99 {wall_e2e['p99_ms']}ms")
     if s.get("net_overhead_ms") is not None:
         lines.append(f"净开销（端到端 avg − baseline 执行 avg）: "
                      f"{s['net_overhead_ms']}ms/条")

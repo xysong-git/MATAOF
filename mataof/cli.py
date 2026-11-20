@@ -28,10 +28,20 @@ def _build_runner(args) -> PipelineRunner:
     config = RunnerConfig()
     if getattr(args, "config", None):
         config = load_config_file(args.config)
+    parts = getattr(args, "fixed_plan_parts", None)
+    if parts is not None:
+        config.fixed_strategy = {**(config.fixed_strategy or {}), "device_parts": parts}
+        if config.device_inventory is None and not config.device_inventory_file:
+            config.device_inventory_file = "data/device_inventory.json"
+        if config.knowledge_store:
+            config.knowledge_store = os.path.join(
+                os.path.dirname(config.knowledge_store), f"knowledge_fix{parts}.db")
     if getattr(args, "results_dir", None):
         config.results_dir = args.results_dir
     if getattr(args, "run_id", None):
         config.run_id = args.run_id
+    if getattr(args, "trace_plan", False):
+        config.trace_plan = True
     return PipelineRunner(config)
 
 
@@ -81,46 +91,70 @@ def _cmd_run(args) -> int:
 
     from mataof.report import batch_summary, format_batch_summary
 
-    if pos_queries:
-        bar = tqdm(total=len(pos_queries), desc="位置参数查询", unit="条",
-                   file=sys.stderr) if use_bar else None
-        t0 = time.time()
-        for q in pos_queries:
-            traces.append(runner.run_query(q))
-            if bar is not None:
-                bar.update(1)
-        if bar is not None:
-            bar.close()
-        pos_time = round(time.time() - t0, 2)
-        runner.append_batch_row(pos_time, len(pos_queries), source="位置参数")
+    if runner.dual_session is not None:
+        bar = tqdm(unit="条", desc="双 Agent 查询任务", file=sys.stderr) if use_bar else None
 
-    total_files = len(files)
-    for idx, f in enumerate(files, 1):
-        desc = f"[{idx}/{total_files}] {os.path.basename(f)}"
-        bar = tqdm(unit="条", desc=desc, file=sys.stderr) if use_bar else None
-        t0 = time.time()
-        file_traces = runner.run_file(
-            f,
-            per_file_limit=getattr(args, "per_file_limit", None),
-            sample_mode=getattr(args, "sample", None),
-            sample_seed=getattr(args, "seed", None),
-            workers=getattr(args, "workers", 1),
+        def finish_batch(item, batch, elapsed):
+            if item['kind'] == 'file':
+                started = time.perf_counter()
+                runner.km.store.flush()
+                elapsed += time.perf_counter() - started
+            total = round(elapsed, 2)
+            runner.append_batch_row(total, len(batch), source=item['source'])
+            if item['kind'] == 'file' and not args.json:
+                print()
+                print(format_batch_summary(
+                    batch_summary(batch, total_time_s=total),
+                    title=f"批次：{item['source']} [{item['position']}/{len(files)}]"))
+
+        traces = runner.run_task(
+            queries=pos_queries, files=files,
+            per_file_limit=getattr(args, 'per_file_limit', None),
+            sample_mode=getattr(args, 'sample', None), sample_seed=getattr(args, 'seed', None),
             progress_fn=(lambda: bar.update(1)) if bar is not None else None,
-            # 多文件连续运行：不逐文件排空异步增强（推迟到全部文件后统一排空）
-            drain_llm=False,
-        )
+            batch_fn=finish_batch)
         if bar is not None:
             bar.close()
-        file_time = round(time.time() - t0, 2)
-        traces.extend(file_traces)
-        # 每文件 = 一个批次：立即打印该批次汇总 + 追加 batch 行（最终汇总按批次求和）
-        runner.append_batch_row(file_time, len(file_traces), source=os.path.basename(f))
-        if not args.json:
-            print()
-            print(format_batch_summary(
-                batch_summary(file_traces, total_time_s=file_time),
-                title=f"批次：{os.path.basename(f)} [{idx}/{total_files}]"))
-    total_time_s = round(time.time() - t_batch, 2)
+    else:
+        if pos_queries:
+            bar = tqdm(total=len(pos_queries), desc="位置参数查询", unit="条",
+                       file=sys.stderr) if use_bar else None
+            t0 = time.time()
+            for q in pos_queries:
+                traces.append(runner.run_query(q))
+                if bar is not None:
+                    bar.update(1)
+            if bar is not None:
+                bar.close()
+            pos_time = round(time.time() - t0, 2)
+            runner.append_batch_row(pos_time, len(pos_queries), source="位置参数")
+
+        total_files = len(files)
+        for idx, f in enumerate(files, 1):
+            desc = f"[{idx}/{total_files}] {os.path.basename(f)}"
+            bar = tqdm(unit="条", desc=desc, file=sys.stderr) if use_bar else None
+            t0 = time.time()
+            file_traces = runner.run_file(
+                f,
+                per_file_limit=getattr(args, "per_file_limit", None),
+                sample_mode=getattr(args, "sample", None),
+                sample_seed=getattr(args, "seed", None),
+                workers=getattr(args, "workers", 1),
+                progress_fn=(lambda: bar.update(1)) if bar is not None else None,
+                # 多文件连续运行：不逐文件排空异步增强（推迟到全部文件后统一排空）
+                drain_llm=False,
+            )
+            if bar is not None:
+                bar.close()
+            file_time = round(time.time() - t0, 2)
+            traces.extend(file_traces)
+            # 每文件 = 一个批次：立即打印该批次汇总 + 追加 batch 行（最终汇总按批次求和）
+            runner.append_batch_row(file_time, len(file_traces), source=os.path.basename(f))
+            if not args.json:
+                print()
+                print(format_batch_summary(
+                    batch_summary(file_traces, total_time_s=file_time),
+                    title=f"批次：{os.path.basename(f)} [{idx}/{total_files}]"))
     # B4：按配置排空异步增强（默认 0 秒不等待——主流程不被 LLM 补写阻塞）
     pending = runner.wait_llm_tasks(timeout_s=runner.config.async_drain_timeout)
     if pending:
@@ -130,21 +164,29 @@ def _cmd_run(args) -> int:
     # 关闭后台线程池（不等待）：ThreadPoolExecutor 的 atexit 钩子会在进程退出时
     # join 未完成任务——大轮次下未完成补写可积压数小时，导致汇总打印后进程"卡住"
     runner.stop_llm_executor()
+    learning = runner.flush_dual_agent()
+    if runner.dual_session is not None:
+        runner.close()
+    total_time_s = round(time.time() - t_batch, 2)
     # batch 行已按文件/位置参数分组追加（不再重复追加整轮行）
     for trace in traces:
-        mon = trace["monitoring"]
+        execution = trace["execution"]
+        mon = trace.get("monitoring") or {}
+        assessment = mon.get("performance_assessment") or "insufficient_evidence"
         # --json 模式：摘要走 stderr，stdout 只输出纯 JSON（机器可读）
         out = sys.stderr if args.json else sys.stdout
         print(f"[{trace['query_id']}] type={trace['analysis']['query_type']} | "
               f"strategy={trace['decision']['selected_strategy']['strategy_id']} | "
-              f"status={mon['execution_status']} | assessment={mon['performance_assessment']} | "
-              f"anomalies={len(mon['anomalies'])} | "
+              f"status={execution['execution_status']} | assessment={assessment} | "
+              f"anomalies={len(mon.get('anomalies') or [])} | "
               f"knowledge_conf={trace['knowledge_retrieval']['knowledge_confidence']}",
               file=out)
 
     # ---- 批次执行汇总（P50/P95/P99 等统计只在此生成：多样本 + 真实数据）----
     from mataof.report import batch_summary, format_batch_summary
     summary = batch_summary(traces, total_time_s=total_time_s)
+    if runner.dual_session is not None:
+        summary['learning'] = learning
     if args.json:
         # stdout 纯 JSON：{traces, batch_summary}（机器可读）
         print(json.dumps({"traces": traces, "batch_summary": summary}, ensure_ascii=False))
@@ -213,7 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--run-id", default=None,
                        help="本轮运行标识（缺省自动按时戳生成；用于按轮次过滤汇总）")
     p_run.add_argument("--config", help="JSON 配置文件")
+    p_run.add_argument("--fixed-plan-parts", type=int, choices=[5, 10],
+                       help="固定exact设备分片数（fix5/fix10模式使用，跳过决策选择）")
     p_run.add_argument("--results-dir", help="追踪输出目录（覆盖配置）")
+    p_run.add_argument("--trace-plan", action="store_true",
+                       help="将双 Agent 的候选、决策与执行明细写入每条查询的结果 JSON")
     p_run.add_argument("--json", action="store_true", help="stdout 输出 JSON")
     p_run.set_defaults(func=_cmd_run)
 
