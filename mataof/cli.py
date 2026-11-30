@@ -15,13 +15,48 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
+from pathlib import Path
+import sqlite3
 import sys
 import time
 from typing import Optional
 
 from mataof.runner import PipelineRunner, RunnerConfig, load_config_file
+
+
+def _configure_agent_ablation(config, disabled_agent, results_root):
+    """两个消融共享初始快照，随后分别持久化事实、策略和运行结果。"""
+    if disabled_agent not in ('optimization_decision', 'learning_feedback'):
+        raise ValueError('disabled_agent 只支持 optimization_decision / learning_feedback')
+    if not config.dual_agent or config.knowledge_backend != 'sqlite':
+        raise ValueError('Agent 消融需要双 Agent 配置及 SQLite 知识库')
+
+    def copy_database(source, target):
+        if source and Path(source).is_file() and not target.exists():
+            with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+
+    root = Path(results_root or 'results/ablations')
+    initial = root / 'initial'
+    if not initial.exists():
+        initial.mkdir(parents=True)
+        rule_path = config.dual_agent.get('rules_path')
+        if rule_path is None and config.knowledge_store:
+            rule_path = config.knowledge_store + '.rules.db'
+        copy_database(config.knowledge_store, initial / 'knowledge.db')
+        copy_database(rule_path, initial / 'rules.db')
+
+    directory = root / f'without_{disabled_agent}'
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ('knowledge.db', 'rules.db'):
+        copy_database(initial / name, directory / name)
+    config.knowledge_store = str(directory / 'knowledge.db')
+    config.results_dir = str(directory / 'traces')
+    config.dual_agent = {**config.dual_agent, 'disabled_agent': disabled_agent,
+                         'rules_path': str(directory / 'rules.db')}
 
 
 def _build_runner(args) -> PipelineRunner:
@@ -36,7 +71,11 @@ def _build_runner(args) -> PipelineRunner:
         if config.knowledge_store:
             config.knowledge_store = os.path.join(
                 os.path.dirname(config.knowledge_store), f"knowledge_fix{parts}.db")
-    if getattr(args, "results_dir", None):
+    disabled_agent = (getattr(args, "disable_agent", None)
+                      or config.dual_agent.get('disabled_agent'))
+    if disabled_agent:
+        _configure_agent_ablation(config, disabled_agent, getattr(args, "results_dir", None))
+    elif getattr(args, "results_dir", None):
         config.results_dir = args.results_dir
     if getattr(args, "run_id", None):
         config.run_id = args.run_id
@@ -257,7 +296,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--config", help="JSON 配置文件")
     p_run.add_argument("--fixed-plan-parts", type=int, choices=[5, 10],
                        help="固定exact设备分片数（fix5/fix10模式使用，跳过决策选择）")
-    p_run.add_argument("--results-dir", help="追踪输出目录（覆盖配置）")
+    p_run.add_argument("--disable-agent", choices=["optimization_decision", "learning_feedback"],
+                       help="双 Agent 消融：移除优化决策智能体或学习反馈智能体")
+    p_run.add_argument("--results-dir", help="追踪输出目录（消融模式下为共享初始快照及两组结果的根目录）")
     p_run.add_argument("--trace-plan", action="store_true",
                        help="将双 Agent 的候选、决策与执行明细写入每条查询的结果 JSON")
     p_run.add_argument("--json", action="store_true", help="stdout 输出 JSON")

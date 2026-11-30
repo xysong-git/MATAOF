@@ -1,0 +1,52 @@
+{
+  "knowledge_store": "results/dual-agent-app/knowledge.db",
+  "knowledge_backend": "sqlite",
+  "knowledge_save_interval": 1,
+  "results_dir": "results/dual-agent-app/traces",
+  "executor": {
+    "type": "iotdb",
+    "host": "127.0.0.1",
+    "port": 6667,
+    "user": "root",
+    "password": "root",
+    "fetch_size": 1024,
+    "measure_baseline": false,
+    "retry_native_plan_timeout": true,
+    "paired_native_limit": 1600
+  },
+  "database_state": {"data_scale_level": "small"},
+  "plan_max_parallelism": 4,
+  "agents": {"enabled": false},
+  "llm_required": true,
+  "llm": {
+    "provider": "openai",
+    "connection_file": "config.llm.json",
+    "decision_mode": "llm_plan_primary",
+    "cache_file": null
+  },
+  "dual_agent": {
+    "mode": "learning",
+    "rules_path": "results/dual-agent-app/rules.db",
+    "scope_version": 2,
+    "datanode_load": {
+      "snapshot_path": "results/dual-agent-app/datanode-load.json",
+      "node_id": "local-datanode",
+      "high_cpu_percent": 60,
+      "max_age_s": 3
+    },
+    "learned_rule_direct": true,
+    "rotate_unstable_templates": true,
+    "scoped_evidence_learning": true,
+    "compact_learning_ids": true,
+    "lightweight_plan_runtime": true,
+    "closed_loop": true,
+    "max_execution_rounds": 2,
+    "require_paired_evidence": true,
+    "max_candidates": 12,
+    "learning_batch_size": 16,
+    "decision_deadline_ms": 30000,
+    "learning_deadline_ms": 45000,
+    "decision_max_tokens": 256,
+    "learning_max_tokens": 512
+  }
+}

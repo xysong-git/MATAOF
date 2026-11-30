@@ -111,6 +111,11 @@ class RuleStore:
                 execution_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL,
                 scope_key TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS observation_scope ON observations(scope_key,sequence);
+            CREATE INDEX IF NOT EXISTS observation_template_window ON observations(
+                scope_key, json_extract(payload, '$.template_key'), sequence DESC, execution_id DESC);
+            CREATE INDEX IF NOT EXISTS observation_query_template_window ON observations(
+                scope_key, json_extract(payload, '$.query_group'),
+                json_extract(payload, '$.template_key'), sequence DESC, execution_id DESC);
             CREATE TABLE IF NOT EXISTS rule_events (
                 event_id TEXT PRIMARY KEY, knowledge_version INTEGER UNIQUE NOT NULL,
                 rule_id TEXT NOT NULL, rule_version INTEGER NOT NULL,
@@ -214,23 +219,25 @@ class RuleStore:
 
     def recent_template_observations(self, scope, *, cutoff, query_group=None):
         """Use one per-template window for decisions, learning and publication."""
-        where = ['scope_key=?', 'sequence<=?', _CURRENT_EVIDENCE_SQL]
-        args = [digest(scope), cutoff, PERFORMANCE_EXECUTION_TIMING]
+        where = ['scope_key=?', 'sequence<=?']
+        args = [digest(scope), cutoff]
+        index = 'observation_template_window'
         if query_group is not None:
             where.append("json_extract(payload, '$.query_group')=?")
             args.append(query_group)
+            index = 'observation_query_template_window'
+        source = ' FROM observations INDEXED BY '+index+' WHERE '+' AND '.join(where)
         with self._lock:
-            rows = self._conn.execute("""
-                SELECT payload FROM (
-                    SELECT payload, ROW_NUMBER() OVER (
-                        PARTITION BY json_extract(payload, '$.template_key')
-                        ORDER BY sequence DESC, execution_id DESC
-                    ) AS position
-                    FROM observations WHERE """+' AND '.join(where)+"""
-                ) WHERE position<=16 ORDER BY json_extract(payload, '$.sequence'),
-                                              json_extract(payload, '$.execution_id')
-            """, args).fetchall()
-        return [json.loads(payload) for payload, in rows]
+            templates = self._conn.execute(
+                "SELECT DISTINCT json_extract(payload, '$.template_key')"+source, args).fetchall()
+            rows = []
+            for template, in templates:
+                rows.extend(self._conn.execute(
+                    'SELECT payload'+source+" AND json_extract(payload, '$.template_key') IS ? AND "
+                    +_CURRENT_EVIDENCE_SQL+' ORDER BY sequence DESC, execution_id DESC LIMIT 16',
+                    (*args, template, PERFORMANCE_EXECUTION_TIMING)).fetchall())
+        return sorted((json.loads(payload) for payload, in rows),
+                      key=lambda record: (record['sequence'], record['execution_id']))
 
     def recent_query_observations(self, scope, query_group, *, cutoff):
         return self.recent_template_observations(scope, cutoff=cutoff, query_group=query_group)

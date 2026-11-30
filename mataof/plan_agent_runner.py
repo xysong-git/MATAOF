@@ -127,6 +127,8 @@ def run_plan_task(runner, *, queries=(), files=(), items=None, per_file_limit=No
 def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=()):
     """One ordered request; learning only sees facts completed before the next request."""
     entry = time.perf_counter()
+    disabled_agent = runner.config.dual_agent.get('disabled_agent')
+    selector = 'fixed_selector' if disabled_agent == 'optimization_decision' else 'optimization_decision'
     load_config = runner.config.dual_agent.get('datanode_load')
     read_load = partial(_datanode_load, load_config) if load_config else None
     versioned_scope = runner.config.dual_agent.get('scope_version') == SCOPE_VERSION
@@ -259,6 +261,10 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
                                'reason': reason or meta['failure'] or meta['decision_source']})
         if defer_fallback:
             decision['selected_strategy']['defer_plan_fallback'] = True
+        if meta.get('skip_native_pair'):
+            decision['selected_strategy']['skip_native_pair'] = True
+            decision['selected_strategy']['paired_native_skip_reason'] = meta.get(
+                'paired_native_skip_reason', 'native_recovery_exhausted')
         decided = time.perf_counter()
         execute_query = partial(_with_execution_load, runner.executor, read_load=read_load) if read_load else None
         info = runner._execute_and_monitor(decision, query, query_id, analysis,
@@ -282,7 +288,7 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
                 'result_equivalent': metrics.get('result_equivalent'),
                 'paired_native_reference': metrics.get('paired_native_reference'),
             })
-        tool_calls.append({'agent': 'optimization_decision', 'tool': 'execute_plan',
+        tool_calls.append({'agent': selector, 'tool': 'execute_plan',
                            'decision_source': meta['decision_source'],
                            'plan_key': result['selected_plan']['plan_key'],
                            'elapsed_ms': info['execution_ms']})
@@ -320,6 +326,8 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
             'fallback': fallback, 'equivalent': metrics.get('result_equivalent'),
             'paired_trial': meta.get('paired_trial', False),
             'decision_source': meta['decision_source'],
+            **({'paired_native_skip_reason': metrics['paired_native_skip_reason']}
+               if 'paired_native_skip_reason' in metrics else {}),
             **({'native_decision_context': meta['native_decision_context']}
                if ('native_decision_context' in meta
                    and sorted(meta['candidate_plan_keys'].values())
@@ -327,6 +335,7 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
         }
         if load is not None:
             observation['datanode_load'] = {'decision': meta.get('decision_load', load), **loads}
+        runner.dual_session.confirm_native_pair(meta, observation)
         return observation
 
     def record_attempt(result, info, attempt):
@@ -376,17 +385,22 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
         if fallback or execution['execution_status'] != 'success' or metrics.get('result_equivalent') is False:
             meta['decision_valid'] = False
             meta['llm_success'] = False
+
+        def recorded_attempts(attempt, attempt_metrics):
+            recovery = attempt_metrics.get('plan_timeout_recovery')
+            if recovery is None:
+                return [attempt]
+            return [{**attempt, **recovery['initial_attempt']},
+                    {'plan_key': attempt['plan_key'], 'fallback': False,
+                     **recovery['retry_attempt'], 'session_reset_ms': recovery['session_reset_ms']}]
+
         attempts = [{'plan_key': plan['plan_key'], 'fallback': False}]
         if meta.get('paired_trial'):
             attempts[0]['paired_trial'] = True
         if closed_loop:
             attempts[0].update(status=metrics.get('plan_attempt_status', execution['execution_status']),
                                elapsed_ms=metrics.get('plan_attempt_ms', metrics.get('response_time_ms')))
-        recovery = metrics.get('plan_timeout_recovery')
-        if recovery:
-            attempts[0]['status'] = 'timeout'
-            attempts.append({'plan_key': plan['plan_key'], 'fallback': False,
-                             'status': metrics['plan_attempt_status']})
+        attempts = recorded_attempts(attempts[0], metrics)
         if fallback:
             attempts.append({'plan_key': None, 'fallback': True})
         if previous is not None:
@@ -394,13 +408,14 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
             first_plan, first_execution = first['selected_plan'], first_info['execution']
             first_metrics = first_execution['metrics']
             meta['initial_execution_plan_key'] = first_plan['plan_key']
-            attempts.insert(0, {
+            first_attempt = {
                 'plan_key': first_plan['plan_key'], 'fallback': bool(first_metrics.get('plan_fallback')),
                 'status': first_metrics.get('plan_attempt_status', first_execution['execution_status']),
                 'elapsed_ms': first_metrics.get('plan_attempt_ms', first_metrics.get('response_time_ms')),
-            })
+            }
             if first['meta'].get('paired_trial'):
-                attempts[0]['paired_trial'] = True
+                first_attempt['paired_trial'] = True
+            attempts = recorded_attempts(first_attempt, first_metrics) + attempts
         meta['execution_attempts'] = attempts
         execution_loads = metrics.get('datanode_load') or {}
         actual_load = execution_loads.get('plan_before') or (
@@ -450,8 +465,10 @@ def run_plan_query(runner, query, query_id, source, sampling, *, input_actions=(
         wall_end_to_end_ms = ms(entry, learned) if closed_loop else ms(entry, monitored)-info['monitoring_ms']
         trace = {
             'query_id': query_id, 'query': query, 'source': source, 'sampling': sampling,
-            'control_flow': 'dual_agent', 'ablation': dict(runner.ablation),
-            'llm_enabled': True, 'llm_shared': True, 'decision_mode': 'llm_plan_primary',
+            'control_flow': 'dual_agent',
+            'ablation': {**runner.ablation, **({'disabled_agent': disabled_agent} if disabled_agent else {})},
+            'llm_enabled': True, 'llm_shared': disabled_agent is None,
+            'decision_mode': 'fixed_selector' if disabled_agent == 'optimization_decision' else 'llm_plan_primary',
             'analysis': analysis, 'decision': decision, 'execution': execution,
             'monitoring': feedback, 'monitoring_reference': info['monitoring_reference'],
             'knowledge_retrieval': {'matched_count': len(retrieval.get('matched_records', [])) if retrieval else None,

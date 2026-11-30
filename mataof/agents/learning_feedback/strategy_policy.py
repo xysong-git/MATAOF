@@ -16,7 +16,15 @@ FEATURES = ('device_count', 'projection_count', 'output_columns', 'time_span_ms'
                 for stat in ('count', 'min', 'max'))
 PARAMETERS = ('partition', 'time_parts', 'device_parts', 'parallelism', 'fetch_size')
 POLICY_SCHEMA_VERSION = 4
+POLICY_SCORING_VERSION = 1
 _STATE = ('__state__', '')
+
+
+def _successful_pair_skip(record):
+    return (record.get('execution_status') == 'success' and not record.get('fallback')
+            and record.get('equivalent') is not False
+            and record.get('paired_native_skip_reason') in (
+                'verified_policy_reuse', 'native_pair_budget_exhausted'))
 
 
 def learning_family(scope, analysis):
@@ -114,8 +122,11 @@ def query_features(scope, analysis, load=None):
 def _leaf_summary(rows):
     groups = [group for _, group in rows]
     samples = [sample for group in groups for sample in group['samples']]
-    predicted = statistics.mean(ratio for ratio, _ in rows)
-    dispersion = statistics.mean(abs(ratio - predicted) for ratio, _ in rows)
+    weights = [group['summary']['weight'] for group in groups]
+    total_weight = sum(weights)
+    predicted = sum(weight * ratio for weight, (ratio, _) in zip(weights, rows)) / total_weight
+    dispersion = sum(weight * abs(ratio - predicted)
+                     for weight, (ratio, _) in zip(weights, rows)) / total_weight
     datasets = {digest(group['dataset']): group['dataset'] for group in groups}
     return {
         'predicted_ratio': predicted, 'ratio_dispersion': dispersion,
@@ -129,18 +140,30 @@ def _leaf_summary(rows):
     }
 
 
-def _fit(policy):
-    """One row per SQL/load group prevents repeated SQLs dominating the fit."""
+def _summarize_group(group):
+    samples = group['samples']
+    native_ms = sum(s['native_ms'] for s in samples)
+    return {
+        'features': [statistics.mean(s['features'][name] for s in samples) for name in FEATURES],
+        'ratio': sum(s['observed_ms'] for s in samples) / native_ms,
+        # Repeating one SQL does not increase its influence on the learned choice.
+        'weight': native_ms / len(samples),
+    }
+
+
+def _fit(policy, *, reuse_summaries=False):
+    """Fit one row per SQL/load group; reuse summaries only after explicit invalidation."""
     from sklearn.tree import DecisionTreeRegressor
 
     rows = []
     for group in policy['groups'].values():
-        samples = group['samples']
-        features = [statistics.mean(s['features'][name] for s in samples) for name in FEATURES]
-        ratio = sum(s['observed_ms'] for s in samples) / sum(s['native_ms'] for s in samples)
-        rows.append((features, ratio, group))
+        if not reuse_summaries or 'weight' not in group.get('summary', {}):
+            group['summary'] = _summarize_group(group)
+        summary = group['summary']
+        rows.append((summary['features'], summary['ratio'], group))
     estimator = DecisionTreeRegressor(max_depth=3, min_samples_leaf=2, random_state=0)
-    estimator.fit([row[0] for row in rows], [row[1] for row in rows])
+    estimator.fit([row[0] for row in rows], [row[1] for row in rows],
+                  sample_weight=[row[2]['summary']['weight'] for row in rows])
     tree = estimator.tree_
     leaves = {}
     for leaf, (_, ratio, group) in zip(estimator.apply([row[0] for row in rows]), rows):
@@ -161,17 +184,25 @@ def _fit(policy):
 
 
 class StrategyPolicy:
-    def __init__(self, store):
+    def __init__(self, store, *, frozen=False):
         self.store = store
+        self.frozen = frozen
         persisted = store.load_strategy_policies()
         state = persisted.pop(_STATE, {})
         if (persisted or state) and state.get('schema_version') != POLICY_SCHEMA_VERSION:
-            store.clear_strategy_policies()
+            if not frozen:
+                store.clear_strategy_policies()
             persisted, state = {}, {}
         self.policies = persisted
         self.sequence = state.get('sequence', 0)
         self.boundary_ids = set(state.get('execution_ids', []))
         self.local_attempts = state.get('local_attempts', {})
+        if not frozen and persisted and state.get('scoring_version') != POLICY_SCORING_VERSION:
+            for policy in self.policies.values():
+                _fit(policy, reuse_summaries=True)
+            self.store.save_strategy_policies({
+                **self.policies, _STATE: {**state, 'scoring_version': POLICY_SCORING_VERSION},
+            })
 
     def _consume(self, records, *, persist):
         changed = set()
@@ -184,7 +215,7 @@ class StrategyPolicy:
             if sequence != self.sequence:
                 self.sequence, self.boundary_ids = sequence, set()
             self.boundary_ids.add(execution_id)
-            if record.get('plan_id') in (None, 'baseline_single_df'):
+            if record.get('plan_id') in (None, 'baseline_single_df') or _successful_pair_skip(record):
                 continue
             scope, analysis = record['scope'], record.get('analysis') or {}
             family = learning_family(scope, analysis)
@@ -195,9 +226,14 @@ class StrategyPolicy:
             self.local_attempts.setdefault(attempt_key, execution_id)
             pair = paired_native_comparison(record)
             params = record.get('plan_parameters')
+            if params:
+                parameters = {name: params[name] for name in PARAMETERS}
+                if pair is None:
+                    parameter_attempt = digest([family, dataset, features['load_bucket'], parameters])
+                    self.local_attempts.setdefault(parameter_attempt,
+                                                   {'execution_id': execution_id, 'sequence': sequence})
             if pair is None or not params:
                 continue
-            parameters = {name: params[name] for name in PARAMETERS}
             key = (digest(family), digest(parameters))
             policy = self.policies.setdefault(key, {'family': family, 'parameters': parameters,
                                                      'groups': {}, 'nodes': []})
@@ -208,14 +244,16 @@ class StrategyPolicy:
             group['samples'].append({'execution_id': execution_id, 'sequence': sequence,
                                      'features': features, **{name: pair[name] for name in ('observed_ms', 'native_ms')}})
             group['samples'] = group['samples'][-16:]
+            group.pop('summary', None)
             policy['updated_sequence'] = sequence
             changed.add(key)
         for key in changed:
-            _fit(self.policies[key])
+            _fit(self.policies[key], reuse_summaries=True)
         if persist and advanced:
             self.store.save_strategy_policies({
                 **{key: self.policies[key] for key in changed},
-                _STATE: {'schema_version': POLICY_SCHEMA_VERSION, 'sequence': self.sequence,
+                _STATE: {'schema_version': POLICY_SCHEMA_VERSION,
+                         'scoring_version': POLICY_SCORING_VERSION, 'sequence': self.sequence,
                          'local_attempts': self.local_attempts,
                          'execution_ids': sorted(self.boundary_ids)},
             })
@@ -229,6 +267,8 @@ class StrategyPolicy:
         return {'updated_policies': len(changed), 'updated_sequence': self.sequence}
 
     def recommend(self, scope, analysis, *, cutoff, load=None):
+        if self.frozen:
+            return self._recommend(scope, analysis, load)
         if cutoff < self.sequence:
             # A historical decision must not read a model fitted on later facts.
             historical = object.__new__(StrategyPolicy)
@@ -239,6 +279,65 @@ class StrategyPolicy:
             return historical._recommend(scope, analysis, load)
         self._sync(cutoff)
         return self._recommend(scope, analysis, load)
+
+    def trial_coverage(self, scope, analysis, *, cutoff, parameters, query_group, load=None):
+        """Read per-parameter trial progress across SQLs in the same dataset and load."""
+        policies = self.policies
+        attempts = self.local_attempts
+        if not self.frozen and cutoff < self.sequence:
+            historical = object.__new__(StrategyPolicy)
+            historical.store, historical.policies = self.store, {}
+            historical.sequence, historical.boundary_ids = 0, set()
+            historical.local_attempts = {}
+            historical._consume(self.store.strategy_observations(since=0, cutoff=cutoff), persist=False)
+            policies = historical.policies
+            attempts = historical.local_attempts
+        family = learning_family(scope, analysis)
+        family_key = digest(family)
+        dataset = dataset_identity(scope, analysis)
+        bucket = query_features(scope, analysis, load)['load_bucket']
+        coverage = {}
+        missing_attempts = set()
+        for params in parameters:
+            strategy_key = digest(params)
+            policy = policies.get((family_key, strategy_key))
+            count = query_count = 0
+            observed_ms = native_ms = 0.0
+            query_groups = set()
+            for group in policy['groups'].values() if policy is not None else ():
+                if group['dataset'] != dataset:
+                    continue
+                samples = [sample for sample in group['samples']
+                           if sample['sequence'] <= cutoff and sample['features']['load_bucket'] == bucket]
+                if not samples:
+                    continue
+                count += len(samples)
+                observed_ms += sum(sample['observed_ms'] for sample in samples)
+                native_ms += sum(sample['native_ms'] for sample in samples)
+                query_groups.add(group['query_group'])
+                if group['query_group'] == query_group:
+                    query_count += len(samples)
+            attempt = attempts.get(digest([family, dataset, bucket, params]))
+            coverage[strategy_key] = {'paired_samples': count,
+                                      'query_group_count': len(query_groups), 'query_samples': query_count,
+                                      'observed_ms': observed_ms, 'native_ms': native_ms,
+                                      'total_relative_latency': observed_ms / native_ms if count else None,
+                                      'attempted_without_pair': attempt is not None
+                                      and attempt['sequence'] <= cutoff}
+            if count == 0 and attempt is None:
+                missing_attempts.add(strategy_key)
+        legacy_attempt = attempts.get(digest([family, dataset, bucket]))
+        if missing_attempts and legacy_attempt is not None:
+            # Older snapshots only remember the first family-level attempt.
+            record = self.store.observations(cutoff=max(self.sequence, cutoff),
+                                             execution_ids=[legacy_attempt])[0]
+            if (record['sequence'] <= cutoff and record.get('plan_parameters')
+                    and not _successful_pair_skip(record)
+                    and paired_native_comparison(record) is None):
+                key = digest({name: record['plan_parameters'][name] for name in PARAMETERS})
+                if key in missing_attempts:
+                    coverage[key]['attempted_without_pair'] = True
+        return coverage
 
     def _recommend(self, scope, analysis, load):
         family = learning_family(scope, analysis)

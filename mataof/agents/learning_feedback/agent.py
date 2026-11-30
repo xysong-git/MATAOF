@@ -179,6 +179,7 @@ class LearningFeedbackAgent:
     def __init__(self, llm, store, config=None, *, mode='learning'):
         self.llm, self.store, self.config = llm, store, dict(config or {})
         self.mode = mode
+        self._feedback_disabled = self.config.get('disabled_agent') == 'learning_feedback'
         self._learning_lock = threading.RLock()
         self._template_decision_reuse = self.config.get('template_decision_reuse') is True
         self._scoped_evidence_learning = self.config.get('scoped_evidence_learning') is True
@@ -206,11 +207,12 @@ class LearningFeedbackAgent:
         self.tools.register('update_experience', self.observe_attempts, side_effect='write')
         self.tools.register('update_strategy', self._update_strategy, side_effect='write')
         self.tools.register('recommend_strategy', self._recommend_strategy)
+        self.tools.register('trial_coverage', self._trial_coverage)
 
     def _policy(self):
         if self._strategy_policy is None:
             from .strategy_policy import StrategyPolicy
-            self._strategy_policy = StrategyPolicy(self.store)
+            self._strategy_policy = StrategyPolicy(self.store, frozen=self._feedback_disabled)
         return self._strategy_policy
 
     def _update_strategy(self, record):
@@ -221,18 +223,34 @@ class LearningFeedbackAgent:
 
     def recommend_strategy(self, scope, analysis, *, cutoff, load=None, meta=None):
         """Recommend learned parameters for a new SQL without a model request."""
-        if not self._strategy_learning or scope.get('scope_version') != SCOPE_VERSION:
+        enabled = self._strategy_learning or (
+            self._feedback_disabled and self.config.get('require_paired_evidence') is True)
+        if not enabled or scope.get('scope_version') != SCOPE_VERSION:
             return []
         with self._learning_lock:
             return self._call_tool('recommend_strategy', meta, scope=scope, analysis=analysis,
                                    cutoff=cutoff, load=load)
 
+    def _trial_coverage(self, scope, analysis, *, cutoff, parameters, query_group, load=None):
+        return self._policy().trial_coverage(scope, analysis, cutoff=cutoff, parameters=parameters,
+                                             query_group=query_group, load=load)
+
+    def trial_coverage(self, scope, analysis, *, cutoff, parameters, query_group, load=None, meta=None):
+        with self._learning_lock:
+            return self._call_tool('trial_coverage', meta, scope=scope, analysis=analysis,
+                                   cutoff=cutoff, parameters=parameters, query_group=query_group, load=load)
+
     def _call_tool(self, name, meta=None, **kwargs):
         started = time.perf_counter()
         value = self.tools.call(name, **kwargs)
         if meta is not None:
+            snapshot = self._feedback_disabled and name in ('recommend_strategy', 'trial_coverage')
             meta.setdefault('feedback_tool_calls', []).append({
-                'agent': 'learning_feedback', 'tool': name, 'decision_source': 'policy',
+                'agent': ('runtime' if snapshot else 'execution_facts')
+                         if self._feedback_disabled else 'learning_feedback',
+                'tool': name,
+                'decision_source': ('snapshot' if snapshot else 'runtime')
+                                   if self._feedback_disabled else 'policy',
                 'elapsed_ms': (time.perf_counter()-started)*1000})
         return value
 
@@ -693,6 +711,8 @@ class LearningFeedbackAgent:
             skip_reason = 'native_pair_budget_exhausted'
         elif comparison is None and not _is_measured_native(record):
             skip_reason = 'no_valid_native_evidence'
+        elif result['meta']['decision_source'] == 'policy_coverage_trial':
+            skip_reason = 'policy_coverage_recorded'
         elif (result['meta']['decision_source'] in (
                 'historical_native_direct', 'query_native_reuse', 'query_measured_native',
                 'learned_policy_native')
@@ -920,7 +940,8 @@ class LearningFeedbackAgent:
             self._last_learning_flush_cutoff = None
         learning = None
         if self._scoped_evidence_learning:
-            gate = self._gate_event('disabled', 'mode_disables_learning')
+            gate = self._gate_event('disabled', 'learning_feedback_disabled'
+                                   if self._feedback_disabled else 'mode_disables_learning')
             if self.mode == 'learning':
                 if stored and learn:
                     cutoff = stored[-1]['sequence']

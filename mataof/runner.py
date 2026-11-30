@@ -896,7 +896,14 @@ class PipelineRunner:
         # 监控 Agent 的 LLM 解读由 runner 的合并调用统一管理（不重复调用）
         try:
             if not (self.ablation["no_monitoring_feedback"] or self.ablation["no_query_analysis"]):
-                if callable(historical_records):
+                plan = (decision.get('selected_strategy') or {}).get('execution_plan') or {}
+                if (execution.execution_status == 'success'
+                        and plan.get('plan_id') == _BASELINE_PLAN_ID
+                        and not execution.metrics.get('plan_fallback')):
+                    # Native itself is not evidence of an optimization gain or loss.
+                    paired_reference_source = 'native_self_reference'
+                    monitoring_input['baseline_metrics'] = None
+                elif callable(historical_records):
                     # The lightweight plan path can defer similarity retrieval:
                     # an exact, fully checked current Native pair is stronger
                     # evidence than a historical shape match.
@@ -912,16 +919,9 @@ class PipelineRunner:
                         and type(latency) in (int, float) and math.isfinite(latency) and latency > 0
                         and type(count) is int and count >= 1)
                     if paired:
-                        plan = (decision.get('selected_strategy') or {}).get('execution_plan') or {}
-                        if plan.get('plan_id') == _BASELINE_PLAN_ID:
-                            # Two observations of the same Native action cannot
-                            # establish an optimization improvement.
-                            paired_reference_source = 'native_self_reference'
-                            monitoring_input['baseline_metrics'] = None
-                        else:
-                            paired_reference_source = 'paired_native_reference'
-                            reference = dict(pair)
-                            monitoring_input['baseline_metrics'] = {'response_time_ms': latency}
+                        paired_reference_source = 'paired_native_reference'
+                        reference = dict(pair)
+                        monitoring_input['baseline_metrics'] = {'response_time_ms': latency}
                     else:
                         lookup_started = time.perf_counter()
                         if historical_system_state is not None:

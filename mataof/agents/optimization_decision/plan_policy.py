@@ -175,15 +175,20 @@ class DualAgentSession:
         if mode not in aliases:
             raise ValueError('Unknown dual-agent mode')
         self.mode, self.llm = aliases[mode], llm
+        self.disabled_agent = self.config.get('disabled_agent', 'none')
+        self._fixed_selector = self.disabled_agent == 'optimization_decision'
+        self._feedback_enabled = self.disabled_agent != 'learning_feedback'
         self._decision_generations = (3 if self.mode == 'single' or
                                       self.config.get('require_paired_evidence') is True else 2)
         self.store = rule_store or RuleStore(self.config.get('rules_path'))
-        self.feedback = LearningFeedbackAgent(llm, self.store, self.config, mode=self.mode)
+        self.feedback = LearningFeedbackAgent(
+            llm, self.store, self.config, mode=self.mode if self._feedback_enabled else 'frozen')
         self.feedback.confirm_decision = self._confirm_template_decision
         self.feedback.invalidate_decision = self._invalidate_template_cache
         self._learning_lock = self.feedback._learning_lock
-        self._template_decision_reuse = self.config.get('template_decision_reuse') is True
-        self._learned_rule_direct = self.config.get('learned_rule_direct') is True
+        self._template_decision_reuse = (self.config.get('template_decision_reuse') is True
+                                         and not self._fixed_selector)
+        self._learned_rule_direct = self._fixed_selector or self.config.get('learned_rule_direct') is True
         self._rotate_unstable_templates = self.config.get('rotate_unstable_templates') is True
         self._scoped_evidence_learning = self.config.get('scoped_evidence_learning') is True
         self._native_only_direct = self.config.get('native_only_direct') is True
@@ -191,6 +196,7 @@ class DualAgentSession:
         self._template_decisions = {}
         self._latest_template_keys = {}
         self._decisions_awaiting_execution = {}
+        self._verified_native_pair_conditions = set()
 
     def close(self):
         self.store.close()
@@ -203,8 +209,10 @@ class DualAgentSession:
         for item in inputs:
             started = time.perf_counter()
             queries = tools.call('load_queries', item=item)
-            input_action = {'agent': 'optimization_decision', 'tool': 'load_queries',
-                            'decision_source': 'policy', 'reason': '读取任务输入并取得查询列表',
+            input_action = {'agent': 'fixed_selector' if self._fixed_selector else 'optimization_decision',
+                            'tool': 'load_queries',
+                            'decision_source': 'fixed_selector' if self._fixed_selector else 'policy',
+                            'reason': '读取任务输入并取得查询列表',
                             'input_kind': item['kind'], 'query_count': len(queries),
                             'elapsed_ms': (time.perf_counter()-started)*1000}
             batch = []
@@ -220,6 +228,17 @@ class DualAgentSession:
 
     def run_query(self, request, tools, *, tool_calls):
         """Choose prerequisite tools; evidence/model actions control execution and stopping."""
+        if self._fixed_selector:
+            for name in ('analyze_query', 'generate_candidates', 'optimize_query'):
+                started = time.perf_counter()
+                outcome = tools.call(name)
+                entry = {'agent': 'fixed_selector', 'tool': name, 'decision_source': 'fixed_selector',
+                         'ok': True, 'elapsed_ms': (time.perf_counter()-started)*1000}
+                if name in ('analyze_query', 'generate_candidates'):
+                    entry['observation'] = outcome
+                tool_calls.append(entry)
+            return tools.call('complete_query', outcome=outcome)
+
         def policy(ctx, registry):
             observation = ctx.last_observation
             if observation is not None:
@@ -307,16 +326,14 @@ class DualAgentSession:
         plan = first['selected_plan']
         info = execute(first, defer_fallback=plan['family'] != 'baseline')
         execution = info['execution']
-        failed = plan['family'] != 'baseline' and execution['execution_status'] in ('failed', 'timeout')
+        failed = execution['execution_status'] in ('failed', 'timeout')
         improvement = None
         if record_attempt is not None:
             native = next(p for p in request['candidates'] if p.get('plan_id') == 'baseline_single_df')
-            review_started = time.monotonic()
             first_record = record_attempt(first, info, 1)
             request['paired_native_remaining'] = read_pair_budget()
             improvement = self._review_attempt(first, first_record, request, step=1)
             first['meta']['optimization_outcome'] = _optimization_outcome(native, [first_record])
-            deadline += time.monotonic()-review_started
             if not failed and improvement is None:
                 review = first['meta']['execution_reviews'][0]
                 first['meta']['optimization_stop_reason'] = (
@@ -328,7 +345,7 @@ class DualAgentSession:
         remaining = [p for p in first.get('candidates', request['candidates'])
                      if (p.get('plan_key') != plan['plan_key'] or p['family'] == 'baseline')
                      and p.get('plan_key') in first['meta']['candidate_plan_keys'].values()]
-        if failed and first['meta']['decision_source'] == 'shared_policy_trial':
+        if failed and first['meta']['decision_source'] in ('shared_policy_trial', 'policy_coverage_trial'):
             remaining = [p for p in remaining if p['family'] == 'baseline']
         if read_datanode_load is not None:
             request['context'] = scope_with_datanode_load(request['context'], read_datanode_load())
@@ -368,8 +385,24 @@ class DualAgentSession:
             }
             if 'datanode_load' in metrics:
                 observation['datanode_load'] = metrics['datanode_load']
-            final = self.decide(**request, deadline=deadline, execution_observation=observation)
-        final_info = execute(final, defer_fallback=False)
+            decision_started = time.perf_counter()
+            final = self.decide(**request, execution_observation=observation)
+            if plan['family'] == 'baseline' and (
+                    not final['meta']['decision_valid']
+                    or final['meta'].get('optimization_stop_reason')
+                    or final['selected_plan']['plan_key'] == plan['plan_key']):
+                meta = first['meta']
+                meta['stopping_decision_ms'] = (time.perf_counter()-decision_started)*1000
+                for key in ('llm_calls', 'actions', 'bus'):
+                    meta[key] += final['meta'][key]
+                meta['replan_observation'] = observation
+                meta['optimization_stop_reason'] = (final['meta'].get('optimization_stop_reason')
+                    or final['meta'].get('failure') or 'no_alternative_after_native_failure')
+                return first, info, None
+        # Native has already exhausted its recovery; an alternative must not fall back to it again.
+        if failed and plan['family'] == 'baseline':
+            final['meta']['skip_native_pair'] = True
+        final_info = execute(final, defer_fallback=failed and plan['family'] == 'baseline')
         if record_attempt is not None:
             record = record_attempt(final, final_info, 2)
             self._review_attempt(final, record, request, step=2)
@@ -389,9 +422,63 @@ class DualAgentSession:
         return final, final_info, (first, info)
 
     def _review_attempt(self, result, record, request, *, step):
+        if not self._feedback_enabled:
+            result['meta'].setdefault('execution_reviews', []).append({
+                'execution_id': record['execution_id'], 'plan_key': record['plan_key'],
+                'status': 'skipped', 'skip_reason': 'learning_feedback_disabled',
+                'cost_ms': 0.0, 'calls': [], 'actions': [], 'improvement': None})
+            return None
         improvement, bus = deliver_execution(self.feedback, result, record, request, step=step)
         result['meta']['bus'].extend(bus)
         return improvement
+
+    def _native_pair_policy(self, selected, meta, scope):
+        """Recheck a supported condition once per session, then reuse its evidence."""
+        if selected['family'] == 'baseline' or meta.get('paired_trial'):
+            return
+        source = meta['decision_source']
+        if source in ('learned_policy_direct', 'fixed_policy'):
+            selection = meta['learned_policy_selection']
+            recommendation = next(r for r in selection['ranking']
+                                  if r['strategy_key'] == selection['selected_strategy_key'])
+            if (recommendation['experience_source'] != 'dataset'
+                    or recommendation['paired_samples'] < 3 or recommendation['query_group_count'] < 2
+                    or recommendation['selection_ratio'] >= 1):
+                return
+            conditions = [{k: condition[k] for k in ('feature', 'operator', 'threshold')}
+                          for condition in recommendation['conditions']]
+            condition = [recommendation['family_key'], recommendation['target_dataset'],
+                         recommendation['parameters'], recommendation['feature_values']['load_bucket'],
+                         conditions]
+        elif source in ('learned_rule_direct', 'fixed_rule'):
+            statistics = next(r['paired_statistics'] for r in meta['learned_rule_selection']
+                              if r['plan_key'] == selected['plan_key'])
+            if statistics is None:
+                return
+            condition = [scope, meta['rule_ids'], selected['template_key']]
+        elif source == 'query_evidence_direct':
+            condition = [scope, meta['query_evidence_reuse']['plan_key']]
+        else:
+            return
+        key = digest(condition)
+        meta['native_pair_policy'] = {'condition_key': key, 'scope_sha256': digest(scope),
+                                      'reason': 'condition_recheck'}
+        if key in self._verified_native_pair_conditions:
+            meta.update(skip_native_pair=True, paired_native_skip_reason='verified_policy_reuse')
+            meta['native_pair_policy']['reason'] = 'verified_policy_reuse'
+
+    def confirm_native_pair(self, meta, observation):
+        policy = meta.get('native_pair_policy')
+        if policy is None:
+            return
+        key = policy['condition_key']
+        comparison = paired_native_comparison(observation)
+        if (comparison is not None and comparison['latency_ratio'] < 1
+                and digest(scope_of(observation['context'], observation['analysis'])) == policy['scope_sha256']):
+            self._verified_native_pair_conditions.add(key)
+        elif (comparison is not None or observation['execution_status'] != 'success'
+                or observation.get('fallback') or observation.get('equivalent') is False):
+            self._verified_native_pair_conditions.discard(key)
 
     def decide(self, *, query, analysis, candidates, context, sequence, query_id,
                deadline=None, execution_observation=None, paired_native_remaining=None,
@@ -418,9 +505,13 @@ class DualAgentSession:
         baseline = next((p for p in plans if p.get('plan_id') == 'baseline_single_df'), None)
         if baseline is None:
             raise ValueError('A Native baseline candidate is required')
+        fixed_order = [p['plan_key'] for p in plans] if self._fixed_selector else []
         executed_plan_keys = ({improvement_context['execution']['plan_key']}
                               if improvement_context is not None else set())
-        probe_id = (self.config.get('paired_sample_plan_id') if execution_observation is None and improvement_context is None
+        if execution_observation is not None:
+            executed_plan_keys.add(execution_observation['plan_key'])
+        probe_id = (self.config.get('paired_sample_plan_id') if not self._fixed_selector
+                    and execution_observation is None and improvement_context is None
                     and (paired_native_remaining is None or paired_native_remaining > 0) else None)
         probe = None
         if probe_id is not None:
@@ -441,11 +532,13 @@ class DualAgentSession:
         learned_improvement = (improvement_context is not None
                                and improvement_context['suggestion'].get('source') == 'learned_policy')
         version, cutoff = self.store.version, sequence if learned_improvement else sequence-1
-        require_evidence = self.config.get('require_paired_evidence') is True
+        require_evidence = self._fixed_selector or self.config.get('require_paired_evidence') is True
         paired_decision = (require_evidence and self.mode == 'learning' and execution_observation is None
                            and paired_native_remaining is not None)
         trial_enabled = paired_decision and paired_native_remaining > 0
-        if self._template_decision_reuse and not trial_enabled:
+        policy_reuse_only = (paired_decision and not trial_enabled and improvement_context is None
+                             and scope.get('scope_version') == SCOPE_VERSION)
+        if self._template_decision_reuse and not trial_enabled and not policy_reuse_only:
             calibration_input = plans
             plans, evidence_gate = evidence_shortlist(plans, context)
             if plan_trace is not None and evidence_gate['applied']:
@@ -510,7 +603,7 @@ class DualAgentSession:
                 and len({record.get('query_group') or record['query_id'] for record, _ in pairs}) >= 2
                 and any(comparison['degraded'] for _, comparison in pairs)
             )
-            if not trial_enabled:
+            if not trial_enabled and not policy_reuse_only:
                 plans = [p for p in plans if p['plan_id'] == 'baseline_single_df'
                          or p['template_key'] not in deferred_templates]
                 evidence_gate['eligible_candidate_count'] = len(plans)
@@ -536,10 +629,11 @@ class DualAgentSession:
             blocked.update(query_regressions)
             candidate_templates = {p['template_key'] for p in plans}
             for template, pairs in cohorts.items():
-                if template not in candidate_templates and not trial_enabled:
+                if template not in candidate_templates and not (trial_enabled or policy_reuse_only):
                     continue
                 records = [r for r in recent if r['template_key'] == template]
-                if trial_enabled and (regression := paired_regression_evidence(records)) is not None:
+                if ((trial_enabled or policy_reuse_only)
+                        and (regression := paired_regression_evidence(records)) is not None):
                     qualified_regressions[template] = regression
                     continue
                 stats = paired_improvement_evidence(records)
@@ -549,12 +643,15 @@ class DualAgentSession:
                     citations[template] = {r['execution_id'] for r in evidence}
                     evidence_records[template] = evidence
             blocked.update(qualified_regressions)
+            if policy_reuse_only:
+                blocked.update(key for rule in visible if rule['status'] == 'contested'
+                               for key in rule['preferred_template_keys'])
             strict_blocked = blocked | set(deferred_templates)
             strict_blocked.update(r['template_key'] for r in recent if _is_counterevidence(r))
             strict_blocked.update(key for rule in visible if rule['status'] == 'contested'
                                   for key in rule['preferred_template_keys'])
             plans = [p for p in plans if p is baseline or (
-                p['template_key'] not in blocked if trial_enabled else
+                p['template_key'] not in blocked if trial_enabled or policy_reuse_only else
                 p['template_key'] in support and p['template_key'] not in strict_blocked)]
             evidence_gate.update(runtime_paired_evidence=True, paired_trial_enabled=trial_enabled,
                                  eligible_candidate_count=len(plans))
@@ -639,20 +736,33 @@ class DualAgentSession:
                 'candidate_set_hash': identity['candidate_set_hash'],
                 'candidate_plan_keys': plan_keys_by_id, 'llm_calls': [],
                 'learning_cost_ms': 0.0, 'actions': [], 'rule_ids': [], 'failure': None,
-                'bus': [], 'mode': self.mode, 'candidate_evidence_gate': evidence_gate,
+                'bus': [], 'mode': self.mode, 'disabled_agent': self.disabled_agent,
+                'candidate_evidence_gate': evidence_gate,
                 'rule_evaluation': rule_evaluation,
                 'template_decision_reuse': {'enabled': self._template_decision_reuse, 'hit': False}}
         if 'datanode_load' in context:
             meta['decision_load'] = context['datanode_load']
+        native_failed = execution_observation is not None and baseline['plan_key'] in executed_plan_keys
+        if native_failed and (len(plans) == 1 or self._fixed_selector):
+            meta.update(decision_valid=True, decision_source='replan_stopped',
+                        optimization_stop_reason='no_alternative_after_native_failure',
+                        decision_cost_ms=(time.monotonic()-started)*1000)
+            return {'selected_plan': baseline, 'meta': meta, 'decision_status': 'success'}
+        if self._fixed_selector and execution_observation is not None:
+            meta.update(decision_valid=True, decision_source='fixed_failure_native',
+                        proposed_plan_key=baseline['plan_key'],
+                        decision_cost_ms=(time.monotonic()-started)*1000)
+            return {'selected_plan': baseline, 'meta': meta, 'decision_status': 'success'}
         if probe is not None:
             meta.update(decision_valid=True, decision_source='paired_sample',
                         proposed_plan_key=probe['plan_key'],
                         decision_cost_ms=(time.monotonic()-started)*1000)
             return {'selected_plan': catalog[probe['plan_key']], 'meta': meta, 'decision_status': 'success'}
-        if deferred_templates and not trial_enabled:
+        if deferred_templates and not trial_enabled and not policy_reuse_only:
             meta['deferred_template_keys'] = deferred_templates
             if len(plans) == 1 and improvement_context is None:
-                meta.update(decision_valid=True, decision_source='exploration_native_direct',
+                meta.update(decision_valid=True, decision_source=(
+                    'fixed_native' if self._fixed_selector else 'exploration_native_direct'),
                             proposed_plan_key=baseline['plan_key'],
                             decision_cost_ms=(time.monotonic()-started)*1000)
                 return {'selected_plan': baseline, 'meta': meta, 'decision_status': 'success'}
@@ -716,19 +826,21 @@ class DualAgentSession:
         if direct_rules:
             qualified = ({key: plan for key, plan in catalog.items()
                           if plan['template_key'] in support and plan['template_key'] not in strict_blocked}
-                         if trial_enabled else catalog)
+                         if trial_enabled or policy_reuse_only else catalog)
             direct = self._select_learned_plan(direct_rules, scope, version, cutoff, qualified,
                                                support=support if require_evidence else None,
                                                recent=recent if require_evidence or rotate else None)
             if direct is not None:
                 selected, rule_ref, ranking = direct
-                meta.update(decision_valid=True, decision_source='learned_rule_direct',
+                meta.update(decision_valid=True, decision_source=(
+                    'fixed_rule' if self._fixed_selector else 'learned_rule_direct'),
                             proposed_plan_key=selected['plan_key'], rule_ids=[rule_ref],
                             learned_rule_selection=ranking,
                             decision_cost_ms=(time.monotonic()-started)*1000)
                 if plan_trace is not None:
                     plan_trace.append({'stage': '偏好规则择优', 'rule_id': rule_ref,
                                        'selected_plan_key': selected['plan_key'], 'ranking': ranking})
+                self._native_pair_policy(selected, meta, scope)
                 return {'selected_plan': copy.deepcopy(selected), 'meta': meta, 'candidates': plans,
                         'decision_status': 'success'}
         def bind_parameters(parameters):
@@ -752,8 +864,22 @@ class DualAgentSession:
             meta.update(decision_valid=True, proposed_plan_key=selected['plan_key'],
                         candidate_set_hash=digest(bindings), candidate_plan_keys=bindings,
                         decision_cost_ms=(time.monotonic()-started)*1000, **selection_meta)
+            self._native_pair_policy(selected, meta, scope)
             return {'selected_plan': copy.deepcopy(selected), 'meta': meta,
                     'candidates': plans, 'decision_status': 'success'}
+
+        if self._fixed_selector and improvement_context is not None:
+            suggestion = improvement_context['suggestion']
+            candidate = bind_parameters(suggestion['parameters']) if trial_enabled else None
+            if (candidate is not None and candidate['family'] != 'baseline'
+                    and candidate['template_key'] not in blocked
+                    and candidate['plan_key'] not in executed_plan_keys):
+                result = direct_choice(candidate, decision_source='fixed_feedback_proposal', paired_trial=True,
+                    improvement_candidate_origin=('existing' if candidate['plan_key'] in catalog else 'new_compiled'))
+                if result is not None:
+                    return result
+            return direct_choice(baseline, decision_source='fixed_native',
+                                 optimization_stop_reason='no_executable_feedback_proposal')
 
         if learned_improvement:
             suggestion = improvement_context['suggestion']
@@ -788,8 +914,10 @@ class DualAgentSession:
             return direct_choice(baseline, decision_source='learned_policy_retained',
                                  optimization_stop_reason='no_learned_improvement')
 
-        if trial_enabled and execution_observation is None and improvement_context is None:
-            measured_pairs = {}
+        measured_native = None
+        measured_pairs, measured_stats = {}, {}
+        if (not self._fixed_selector and trial_enabled
+                and execution_observation is None and improvement_context is None):
             for pairs in query_cohorts.values():
                 for fact, pair in pairs:
                     measured_pairs.setdefault(fact['plan_key'], []).append((fact, pair))
@@ -819,12 +947,17 @@ class DualAgentSession:
                     return result
             if measured_stats:
                 best_key = min(measured_stats, key=lambda key: (measured_stats[key]['total_relative_latency'], key))
-                return direct_choice(
-                    baseline, decision_source='query_measured_native',
-                    reused_execution_id=measured_pairs[best_key][-1][0]['execution_id'],
-                    query_evidence_reuse={'plan_key': best_key, 'statistics': measured_stats[best_key],
-                                          'evidence_ids': [r['execution_id'] for r, _ in measured_pairs[best_key]]})
+                measured_native = {
+                    'decision_source': 'query_measured_native',
+                    'reused_execution_id': measured_pairs[best_key][-1][0]['execution_id'],
+                    'query_evidence_reuse': {'plan_key': best_key, 'statistics': measured_stats[best_key],
+                                             'evidence_ids': [r['execution_id'] for r, _ in measured_pairs[best_key]]},
+                }
+                if not (self.mode == 'learning' and self._feedback_enabled
+                        and scope.get('scope_version') == SCOPE_VERSION):
+                    return direct_choice(baseline, **measured_native)
 
+        recommendations, policy_native = [], None
         if (self.mode == 'learning' and require_evidence and scope.get('scope_version') == SCOPE_VERSION
                 and execution_observation is None and improvement_context is None and candidate_limit > 1):
             recommendations = self.feedback.recommend_strategy(
@@ -836,7 +969,8 @@ class DualAgentSession:
                                   for r in recommendations)
             for recommendation in recommendations:
                 parameters = recommendation['parameters']
-                shared_trial = (trial_enabled and recommendation['experience_source'] == 'shared'
+                shared_trial = (not self._fixed_selector and trial_enabled
+                                and recommendation['experience_source'] == 'shared'
                                 and recommendation['selection_ratio'] >= 1.0
                                 and not recommendation['local_trial_seen'])
                 candidate = next((p for p in plans if resource_plan_parameters(p) == parameters), None)
@@ -866,6 +1000,7 @@ class DualAgentSession:
                 selection = {'native_ratio': 1.0, 'selected_strategy_key': recommendation['strategy_key'],
                              'evidence_cutoff': cutoff, 'ranking': ranking}
                 result = direct_choice(candidate, decision_source=(
+                    'fixed_policy' if self._fixed_selector else
                     'shared_policy_trial' if shared_trial else 'learned_policy_direct'),
                     learned_policy_selection=selection, **({'paired_trial': True} if shared_trial else {}))
                 if result is not None:
@@ -875,14 +1010,79 @@ class DualAgentSession:
                                            'selected_plan_key': candidate['plan_key']})
                     return result
                 item['binding_status'] = 'not_in_candidate_limit'
-            if covered or shared_negative:
+            if (covered or shared_negative) and not self._fixed_selector:
                 selection = {'native_ratio': 1.0, 'selected_strategy_key': None,
                              'evidence_cutoff': cutoff, 'ranking': ranking}
                 if plan_trace is not None:
                     plan_trace.append({'stage': '同类学习策略择优', **selection,
                                        'selected_plan_key': baseline['plan_key']})
-                return direct_choice(baseline, decision_source='learned_policy_native',
-                                     learned_policy_selection=selection)
+                policy_native = {'decision_source': 'learned_policy_native',
+                                 'learned_policy_selection': selection}
+
+        if measured_native is not None or policy_native is not None:
+            native_choice = {**(policy_native or {}), **(measured_native or {})}
+            if trial_enabled and candidate_limit > 1 and self._feedback_enabled and not self._fixed_selector:
+                # A losing measured parameter does not cover other compiled parameters.
+                losses = {digest(r['parameters']) for r in recommendations
+                          if r['experience_source'] == 'dataset' and r['selection_ratio'] >= 1.0}
+                losses.update(digest(fact['plan_parameters'])
+                              for key, pairs in measured_pairs.items()
+                              if measured_stats[key]['total_relative_latency'] >= 1.0
+                              for fact, _ in pairs if fact.get('plan_parameters'))
+                trials = [(plan, resource_plan_parameters(plan)) for plan in plans
+                          if plan['family'] != 'baseline' and plan['template_key'] not in blocked
+                          and measured_stats.get(plan['plan_key'], {}).get('total_relative_latency', 0) < 1.0]
+                trials = [(plan, parameters) for plan, parameters in trials if digest(parameters) not in losses]
+                if trials:
+                    coverage = self.feedback.trial_coverage(
+                        scope, analysis, cutoff=cutoff, load=context.get('datanode_load'),
+                        parameters=[parameters for _, parameters in trials], query_group=query_group, meta=meta)
+                    meta['candidate_trial_coverage'] = {'evidence_cutoff': cutoff, 'strategies': coverage}
+                    for candidate, parameters in trials:
+                        progress = coverage[digest(parameters)]
+                        if (progress.get('attempted_without_pair') or progress['query_samples'] >= 3
+                                or (progress['total_relative_latency'] is not None
+                                    and progress['total_relative_latency'] >= 1)
+                                or (progress['paired_samples'] >= 3 and progress['query_group_count'] >= 2)):
+                            continue
+                        meta['candidate_trial_coverage']['selected_strategy_key'] = digest(parameters)
+                        if plan_trace is not None:
+                            plan_trace.append({'stage': '未覆盖候选配对', 'parameters': parameters,
+                                               'coverage': progress, 'selected_plan_key': candidate['plan_key']})
+                        trial_choice = {**native_choice, 'decision_source': 'policy_coverage_trial',
+                                        'paired_trial': True}
+                        if policy_native is not None:
+                            trial_choice['learned_policy_selection'] = {
+                                **policy_native['learned_policy_selection'],
+                                'selected_strategy_key': digest(parameters), 'source': 'candidate_coverage'}
+                        return direct_choice(candidate, **trial_choice)
+            return direct_choice(baseline, **native_choice)
+
+        if self._fixed_selector:
+            trials = []
+            for key in fixed_order:
+                candidate = catalog.get(key)
+                if candidate is None or candidate['family'] == 'baseline':
+                    continue
+                template = candidate['template_key']
+                pairs = cohorts.get(template, [])
+                groups = {fact.get('query_group') or fact['query_id'] for fact, _ in pairs}
+                # Reuse the evidence sample floor without treating repeated
+                # measurements of one SQL as coverage of a query family.
+                sampled = (len(query_cohorts.get(template, [])) >= 3
+                           or (len(pairs) >= 3 and len(groups) >= 2))
+                if sampled or template in support or template in blocked:
+                    continue
+                trials.append(candidate)
+            meta['fixed_candidate_order'] = fixed_order
+            if trial_enabled and trials:
+                return direct_choice(trials[0], decision_source='fixed_trial', paired_trial=True)
+            return direct_choice(baseline, decision_source='fixed_native')
+
+        if policy_reuse_only:
+            # An exhausted pairing budget stops trials, not measured policy reuse.
+            return direct_choice(baseline, decision_source='learned_policy_native',
+                                 optimization_stop_reason='native_pair_budget_exhausted')
 
         if trial_enabled and prepare_proposals and candidate_limit > 1 and compile_proposal is None:
             proposal_options, compile_proposal = prepare_proposals()
@@ -1126,12 +1326,18 @@ class DualAgentSession:
             payload['improvement_feedback'] = {**improvement_context,
                                                'paired_native_measured': paired_native_measured,
                                                'suggested_candidate_id': bind_suggestion()}
+        if native_failed:
+            payload['action_arguments']['finish_optimization'] = {}
+            payload['instruction'] += (
+                ' Native has already failed; do not execute it again. '
+                'Choose a remaining executable candidate or finish_optimization.')
         standard_action_arguments = dict(payload['action_arguments'])
         if 'datanode_load' in context:
             payload['datanode_load'] = compact_datanode_load(context['datanode_load'])
         if execution_observation is not None:
             payload['tool_observation'] = {'execution': execution_observation}
-            payload['instruction'] += REPLAN_INSTRUCTION
+            if not native_failed:
+                payload['instruction'] += REPLAN_INSTRUCTION
             if len(plans) == 1:
                 meta.update(decision_source='replan_native_direct', decision_valid=True,
                             proposed_plan_key=baseline['plan_key'])
@@ -1154,6 +1360,8 @@ class DualAgentSession:
             allowed = {'commit_plan'} if executable_ids else set()
             if baseline['plan_key'] not in executed_plan_keys:
                 allowed.add('abstain')
+            if native_failed:
+                allowed.add('finish_optimization')
             if improvement_context is not None:
                 allowed.add('finish_optimization')
                 if not executable_ids and (not proposal_options or proposal_used or step == generations-1):
@@ -1161,7 +1369,7 @@ class DualAgentSession:
                     break
             if step < generations-1:
                 allowed |= {'inspect_plan', 'retrieve_cases'}
-                if self.mode != 'single' and not review_used:
+                if self._feedback_enabled and self.mode != 'single' and not review_used:
                     allowed.add('request_review')
                 if proposal_options and not proposal_used and trial_enabled:
                     allowed.add('propose_candidates')

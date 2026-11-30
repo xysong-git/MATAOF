@@ -1,10 +1,24 @@
 # MATAOF
 
-面向时序数据库（Time-Series Database, TSDB）的多智能体自适应查询优化系统。
+面向时序数据库（Time-Series Database, TSDB）的多智能体协作自适应查询优化系统。
+
+项目目标是产出一个多智能体协作的、面向时序数据库的查询优化系统；实验与论文用于
+验证和呈现系统的优化效果、协作机制与适用边界。
 
 > **当前状态与下一步执行请以 [docs/active-plan.md](docs/active-plan.md) 为唯一权威依据**
 > （含当前目标、核心约束、已确认决策、进度、未解决问题与下一步计划）。
 > 其余 docs/ 文件为规格参考（各 Agent 规格、运行手册）或已标记的历史档案。
+
+**当前进度（2026-11-06）**：基于 `heavy_scale_075` 的双 LLM 主链路已实现：决策模型选择完整合法计划，学习模型审查证据并发布版本化经验。最终回归 1111 项通过、6 项跳过；真实冒烟 96 次调用全值一致，24 次模型提交与实际动作一致。正式净收益和动态收敛尚未验证。实现、限制和大测命令见[实施进度](docs/dual-llm-progress-2026-11-06.md)，实验工具为 `scripts/bench_dual_agent.py`，应用配置为 `config.dual-agent.json`。旧确定性方法的记录继续保留。
+
+历史实验方案、交接记录与旧结果已整理到[历史文档归档](docs/archive/retired-2026-11-05/README.md)。
+当前报告及使用说明见[文档索引](docs/README.md)，执行依据统一见[当前计划](docs/active-plan.md)和[测试指令](docs/test-commands.md)。
+
+切换本地 vLLM 与线上 GPT 时，只修改根目录 `config.llm.json` 的 `model`、
+`base_url`、`api_key` 三项，然后重新启动命令。应用、各规模 LLM 配置和实验入口
+统一引用此文件，客户端自动处理 Qwen3 非思考参数、GPT 推理预算及严格 JSON 输出。
+本机连接文件不进入 Git；新检出可先复制 `config.llm.example.json` 为 `config.llm.json`。
+具体示例见 [LLM 配置说明](docs/cli.md#42-llm-配置共享层混合增强模式)。
 
 研究对象是时序数据库查询优化问题；具体数据库系统（当前实验平台为 Apache IoTDB）
 仅作为实验与实现平台。Agent 不修改数据库内核或源码，而是通过分析查询、数据库状态、
@@ -62,7 +76,7 @@
 - **风险控制**：证据不足时优先安全 baseline/fallback；高风险策略需更强证据
 - **可选的闭环模式**（`agents.optimization_decision.enabled=true`，旧 `agent.enabled`
   仍兼容）：通过运行时执行决策、观察监控反馈，
-  实测 degraded/failed 时排除该计划并重规划，直到达标/无替代/预算耗尽；
+  实际 failed/timeout 时排除该计划并重规划；成功 degraded 默认仅入库，供后续查询学习；
   初始历史证据为空时经 AgentBus 向知识记忆 Agent 请求一次更宽检索；
   逐步尝试与终止原因写入 trace（默认关闭，确定性单次决策路径不变）
 - 输出结构化策略（strategy_id + strategy_parameters + execution_plan）、逐维度
@@ -96,7 +110,8 @@
 历史查询、查询特征、优化策略、数据库状态、系统状态与实际执行结果的
 结构化存储、检索、关联与更新，为 Optimization Decision Agent 提供历史决策依据。
 
-- **append-only 存储**：不修改、不删除历史记录（原子写 JSON 持久化）
+- **append-only 存储**：不修改、不删除历史记录；支持 JSON/JSONL 和 SQLite，
+  SQLite 完整事实与评价一次事务提交，失败回滚并保留此前待写记录
 - 每次完整执行装配为一条记录（Query + Features + Context + Strategy + Execution + Timestamp）
 - 检索：Strong/Moderate/Weak 三层匹配（与决策 Agent 共用同一套多维相似度口径，
   非 SQL 文本匹配）；成功策略模式提取（≥3 次且成功率 ≥0.6）；失败经验保留汇总
@@ -141,6 +156,8 @@ python3 -m pytest tests/ -v
 每轮自动输出 `scripts/agent_profile.py` 行为剖面（控制流/触发率/动作序列/
 总线 intent/成本），用于回答“Agent 是否真的在行动”；
 **三规模查询集（query/ 目录）的一轮实验执行说明见 [docs/run-experiment.md](docs/run-experiment.md)**；
+历史候选对照、宽扫描与矩阵协议仅作追溯，见[历史文档归档](docs/archive/retired-2026-11-05/README.md)；
+当前是否执行实验及具体命令以[测试指令](docs/test-commands.md)为准。
 各 Agent 的输入/输出契约见 docs/ 下的规格文档。
 
 ## 目录结构

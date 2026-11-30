@@ -157,7 +157,8 @@ class IoTDBExecutor:
                  user: str = "root", password: str = "root",
                  fetch_size: int = 1024, measure_baseline: bool = True,
                  session_factory: Optional[Callable[..., Any]] = None,
-                 *, retry_plan_timeout: bool = False, paired_native_limit: int = 0):
+                 *, retry_plan_timeout: bool = False, retry_native_plan_timeout: bool = False,
+                 paired_native_limit: int = 0):
         self._host = host
         self._port = int(port)
         self._user = user
@@ -165,6 +166,7 @@ class IoTDBExecutor:
         self._fetch_size = int(fetch_size)
         self.measure_baseline = bool(measure_baseline)
         self._retry_plan_timeout = bool(retry_plan_timeout)
+        self._retry_native_plan_timeout = bool(retry_native_plan_timeout)
         self._paired_native_remaining = paired_native_limit
         self._paired_native_enabled = paired_native_limit > 0
         self._session_factory = session_factory or _IotdbSession
@@ -247,17 +249,31 @@ class IoTDBExecutor:
             self._plan_sessions[key] = sess
             return sess
 
-    def _run_sql_df(self, sql: str, fetch_size: int, slot: int):
+    def _run_sql_df(self, sql: str, fetch_size: int, slot: int, timings=None):
         """2.0.6 的 todf() 在 SDK 内拉取全部分页并构造 DataFrame。"""
+        timings = {} if timings is None else timings
         session = self._open_plan_session(fetch_size, slot)
-        dataset = session.execute_query_statement(sql)
+        started = time.perf_counter()
         try:
-            return dataset.todf()
+            dataset = session.execute_query_statement(sql)
         finally:
-            dataset.close_operation_handle()
+            timings['submit_ms'] = (time.perf_counter() - started) * 1000
+        try:
+            started = time.perf_counter()
+            try:
+                return dataset.todf()
+            finally:
+                timings['fetch_convert_ms'] = (time.perf_counter() - started) * 1000
+        finally:
+            started = time.perf_counter()
+            try:
+                dataset.close_operation_handle()
+            finally:
+                timings['close_ms'] = (time.perf_counter() - started) * 1000
 
-    def _run_plan_frames(self, plan: dict) -> tuple[list, int, int, int]:
+    def _run_plan_frames(self, plan: dict, *, timings=None, attempt=1) -> tuple[list, int, int, int]:
         """并行执行计划的子查询；返回 (按计划顺序的 frames, parts, parallel, fetch_size)。"""
+        timings = [] if timings is None else timings
         parts = list(plan.get("subqueries") or [])
         ep = plan.get("exec_params") or {}
         fetch_size = ep.get("fetch_size")
@@ -269,8 +285,10 @@ class IoTDBExecutor:
         parallel = max(1, min(parallel, len(parts)))
 
         def _run_part(part: int, sql: str, slot: int):
+            part_timings = {'attempt': attempt, 'part': part, 'fetch_size': fetch_size}
+            timings.append(part_timings)
             try:
-                return self._run_sql_df(sql, fetch_size, slot)
+                return self._run_sql_df(sql, fetch_size, slot, part_timings)
             except Exception as exc:
                 raise _PlanPartError(part, exc) from exc
 
@@ -297,9 +315,15 @@ class IoTDBExecutor:
         return frames, len(parts), parallel, fetch_size
 
     def _execute_plan(self, query: str, plan: dict, *, defer_fallback: bool = False,
+                      skip_native_pair: bool = False,
+                      paired_native_skip_reason: str = 'native_recovery_exhausted',
                       read_datanode_load: Optional[Callable[[], dict]] = None) -> tuple[dict, str, Optional[str]]:
         """执行计划：子查询 → 合并 → 结构校验；失败回退原查询（计入总耗时）。"""
-        metrics: dict = {}
+        metrics: dict = {'plan_part_timings': []}
+        if skip_native_pair:
+            metrics['paired_native_skip_reason'] = paired_native_skip_reason
+        elif self._paired_native_remaining == 0 and plan['plan_id'] != 'baseline_single_df':
+            metrics['paired_native_skip_reason'] = 'native_pair_budget_exhausted'
         loads = None
         if read_datanode_load is not None:
             loads = metrics['datanode_load'] = {'plan_before': read_datanode_load()}
@@ -307,9 +331,12 @@ class IoTDBExecutor:
         try:
             with _measure_df_execution(metrics) as t0:
                 try:
-                    frames, parts, parallel, fetch_size = self._run_plan_frames(plan)
+                    frames, parts, parallel, fetch_size = self._run_plan_frames(
+                        plan, timings=metrics['plan_part_timings'])
                 except _PlanPartError as initial:
-                    if not self._retry_plan_timeout or not str(initial.error).startswith("720:"):
+                    retry_timeout = self._retry_plan_timeout or (
+                        self._retry_native_plan_timeout and plan['plan_id'] == 'baseline_single_df')
+                    if not retry_timeout or not str(initial.error).startswith("720:"):
                         raise
                     from iotdb.utils.exception import StatementExecutionException
                     if not isinstance(initial.error, StatementExecutionException):
@@ -327,9 +354,11 @@ class IoTDBExecutor:
                     recovery["session_reset_ms"] = (retry_started - reset_started) * 1000
                     retry = recovery["retry_attempt"] = {"status": "failed"}
                     try:
-                        frames, parts, parallel, fetch_size = self._run_plan_frames(plan)
+                        frames, parts, parallel, fetch_size = self._run_plan_frames(
+                            plan, timings=metrics['plan_part_timings'], attempt=2)
                     except _PlanPartError as repeated:
-                        retry.update(failed_part=repeated.part, error=str(repeated.error))
+                        retry.update(status=classify_execution_error(repeated.error)[0],
+                                     failed_part=repeated.part, error=str(repeated.error))
                         raise
                     else:
                         retry["status"] = "success"
@@ -366,15 +395,18 @@ class IoTDBExecutor:
         metrics["plan_columns"] = int(len(merged.columns))
         metrics["plan_fallback"] = False
         metrics["plan_attempt_status"] = "success"
-        if self._paired_native_remaining > 0 and plan["plan_id"] != "baseline_single_df":
+        if (not skip_native_pair and self._paired_native_remaining > 0
+                and plan["plan_id"] != "baseline_single_df"):
             self._paired_native_remaining -= 1
             started = time.perf_counter()
             if loads is not None:
                 loads['native_before'] = read_datanode_load()
             native_metrics: dict = {}
+            native_timings = {'attempt': 1, 'fetch_size': self._fetch_size}
+            metrics['paired_native_timings'] = [native_timings]
             try:
                 with _measure_df_execution(native_metrics):
-                    reference = self._run_sql_df(query, self._fetch_size, -1)
+                    reference = self._run_sql_df(query, self._fetch_size, -1, native_timings)
             except Exception as exc:
                 metrics["paired_native_error"] = str(exc)
                 reference = None
@@ -481,14 +513,44 @@ class IoTDBExecutor:
         return self._run_sql(sql, _CpuSampler(), fetch_size=fetch_size)
 
     def _execute_single_df(self, sql: str,
-                           fetch_size: Optional[int] = None
+                           fetch_size: Optional[int] = None, *, retry_timeout: bool = False
                            ) -> tuple[dict, str, Optional[str]]:
         """执行一条 SQL（DataFrame 批量消费，独立采样）→ (metrics, status, reason)。"""
-        metrics: dict = {}
+        metrics: dict = {'native_query_timings': []}
         try:
-            with _measure_df_execution(metrics):
+            with _measure_df_execution(metrics) as started:
                 # slot -1：原查询会话；计划 worker 使用各自独立的 slot。
-                df = self._run_sql_df(sql, int(fetch_size or self._fetch_size), -1)
+                fs = int(fetch_size or self._fetch_size)
+                timings = {'attempt': 1, 'fetch_size': fs}
+                metrics['native_query_timings'].append(timings)
+                try:
+                    df = self._run_sql_df(sql, fs, -1, timings)
+                except Exception as initial:
+                    if not retry_timeout or not str(initial).startswith("720:"):
+                        raise
+                    from iotdb.utils.exception import StatementExecutionException
+                    if not isinstance(initial, StatementExecutionException):
+                        raise
+                    reset_started = time.perf_counter()
+                    recovery = metrics["native_timeout_recovery"] = {
+                        "initial_attempt": {"status": "timeout", "error": str(initial),
+                                            "elapsed_ms": (reset_started - started) * 1000},
+                    }
+                    self.close()
+                    retry_started = time.perf_counter()
+                    recovery["session_reset_ms"] = (retry_started - reset_started) * 1000
+                    retry = recovery["retry_attempt"] = {"status": "failed"}
+                    timings = {'attempt': 2, 'fetch_size': fs}
+                    metrics['native_query_timings'].append(timings)
+                    try:
+                        df = self._run_sql_df(sql, fs, -1, timings)
+                    except Exception as repeated:
+                        retry.update(status=classify_execution_error(repeated)[0], error=str(repeated))
+                        raise
+                    else:
+                        retry["status"] = "success"
+                    finally:
+                        retry["elapsed_ms"] = (time.perf_counter() - retry_started) * 1000
         except Exception as exc:
             status, reason = classify_execution_error(exc)
             return metrics, status, reason
@@ -515,13 +577,14 @@ class IoTDBExecutor:
 
         row：逐行消费（与历史 native baseline 完全一致）；
         df ：DataFrame 完整消费（默认，与 agent 计划路径同消费与计时方式）。
+        df 遇服务端 720 时重建会话并重试一次，计时保留两次尝试和会话重建。
         用于隔离“客户端批量读”与“决策/计划”各自的贡献。
         """
         if result_mode not in ("row", "df"):
             raise ValueError(f"未知 result_mode: {result_mode}（仅支持 row/df）")
         with self._exec_lock:
             if result_mode == "df":
-                metrics, status, reason = self._execute_single_df(sql, fetch_size)
+                metrics, status, reason = self._execute_single_df(sql, fetch_size, retry_timeout=True)
             else:
                 metrics, status, reason = self._execute_single(sql, fetch_size)
         return ExecutionResult(
@@ -560,6 +623,10 @@ class IoTDBExecutor:
                 plan_options = {}
                 if strategy.get("defer_plan_fallback") is True:
                     plan_options['defer_fallback'] = True
+                if strategy.get("skip_native_pair") is True:
+                    plan_options['skip_native_pair'] = True
+                    if 'paired_native_skip_reason' in strategy:
+                        plan_options['paired_native_skip_reason'] = strategy['paired_native_skip_reason']
                 if strategy.get('read_datanode_load') is not None:
                     plan_options['read_datanode_load'] = strategy['read_datanode_load']
                 metrics, status, reason = self._execute_plan(query, plan, **plan_options)
